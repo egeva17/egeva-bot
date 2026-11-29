@@ -10,7 +10,7 @@ Egeva Bot Cloud Edition (Render / 24-7)
 """
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque, defaultdict
 import datetime
 import json
 import logging
@@ -43,8 +43,29 @@ logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=[
     logging.StreamHandler(sys.stdout)
 ])
 
-FULL_INTENTS = 1 | 2 | 128 | 512 | 32768
-FALLBACK_INTENTS = 1 | 128 | 512 | 32768
+# GUILDS(1) + GUILD_MEMBERS(2) + GUILD_MODERATION(4) + GUILD_VOICE_STATES(128) + GUILD_MESSAGES(512) + MESSAGE_CONTENT(32768)
+FULL_INTENTS = 1 | 2 | 4 | 128 | 512 | 32768
+FALLBACK_INTENTS = 1 | 4 | 128 | 512 | 32768
+
+# --- Sunucu Güvenlik Yapılandırması ---
+OWNER_USER_ID = '982357125672095774'  # Sunucu Sahibi (Muaf)
+STAFF_EXEMPT_ROLES = {'1402731079508426752', '1402739998486433922'}  # VA, ♡
+TRUSTED_BOT_IDS = {
+    '1492202181145923694',  # Egeva Bot
+    '282859044593598464',   # ProBot
+    '282286160494067712',   # Pingcord
+    '375805687529209857',   # Streamcord
+    '762217899355013120',   # TempVoice
+    '944016826751389717',   # Lara
+    '408785106942164992',   # OwO
+}
+INVITE_LINK_RE = re.compile(r'(?:https?://)?(?:www\.)?(?:discord\.gg|discord\.com/invite|discordapp\.com/invite|dsc\.gg)/([a-zA-Z0-9_-]+)', re.IGNORECASE)
+nuke_action_tracker = defaultdict(deque)    # actor_id -> deque[timestamps]
+nuke_cooldown_tracker = {}                  # actor_id -> last_punish_ts
+join_raid_tracker = deque()                 # deque[timestamps]
+last_raid_alert_ts = 0.0
+spam_msg_tracker = defaultdict(deque)       # user_id -> deque[(ts, mid, cid, content)]
+spam_cooldown_tracker = {}                  # user_id -> last_action_ts
 
 cached_invites = {}
 cached_vanity = {'uses': 0}
@@ -250,9 +271,323 @@ async def check_and_delete_empty_channel(channel_id, http_client: httpx.AsyncCli
     except Exception:
         pass
 
+# --- Sunucu Güvenlik Kalkanı (Anti-Nuke, Anti-Bot-Add, Anti-Raid, Anti-Spam) ---
+
+async def send_security_alert(title, description, color, fields, http_client: httpx.AsyncClient):
+    headers = {'Authorization': f'Bot {BOT_TOKEN}', 'Content-Type': 'application/json'}
+    embed = {
+        'title': title,
+        'description': description,
+        'color': color,
+        'fields': fields or [],
+        'footer': {'text': 'Egeva Güvenlik Sistemi • Otomatik Koruma'},
+        'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat()
+    }
+    try:
+        await http_client.post(
+            f"https://discord.com/api/v10/channels/{LOG_CHANNEL_ID}/messages",
+            headers=headers,
+            json={'embeds': [embed], 'allowed_mentions': {'parse': []}}
+        )
+    except Exception as e:
+        logging.error(f"Security alert send error: {e}")
+
+async def timeout_member(uid, seconds, reason, http_client: httpx.AsyncClient):
+    if str(uid) == OWNER_USER_ID:
+        return False
+    headers = {
+        'Authorization': f'Bot {BOT_TOKEN}',
+        'Content-Type': 'application/json',
+        'X-Audit-Log-Reason': reason[:120]
+    }
+    until_iso = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)).isoformat()
+    try:
+        r = await http_client.patch(
+            f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+            headers=headers,
+            json={'communication_disabled_until': until_iso}
+        )
+        return r.status_code in (200, 204)
+    except Exception:
+        return False
+
+async def strip_member_roles_or_kick(uid, is_bot, reason, http_client: httpx.AsyncClient):
+    if str(uid) in (OWNER_USER_ID, APPLICATION_ID):
+        return "Muaf"
+    headers = {
+        'Authorization': f'Bot {BOT_TOKEN}',
+        'Content-Type': 'application/json',
+        'X-Audit-Log-Reason': reason[:120]
+    }
+    actions_done = []
+    try:
+        if is_bot:
+            kr = await http_client.delete(f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}", headers=headers)
+            if kr.status_code in (200, 204):
+                actions_done.append("Bot Atıldı (Kick)")
+        else:
+            until_iso = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=24)).isoformat()
+            pr = await http_client.patch(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                headers=headers,
+                json={'roles': [], 'communication_disabled_until': until_iso}
+            )
+            if pr.status_code in (200, 204):
+                actions_done.append("Tüm Roller Alındı + 24 Saat Timeout")
+            else:
+                kr = await http_client.delete(f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}", headers=headers)
+                if kr.status_code in (200, 204):
+                    actions_done.append("Kullanıcı Atıldı (Kick)")
+    except Exception as e:
+        logging.error(f"Neutralize error for {uid}: {e}")
+    return ", ".join(actions_done) if actions_done else "Yetki Sınırı Nedeniyle Manuel Kontrol Gerekli"
+
+async def guard_unauthorized_bot_add(user, http_client: httpx.AsyncClient):
+    bot_id = str(user.get('id', '0'))
+    bot_name = user.get('username', 'Bilinmeyen Bot')
+    if bot_id in TRUSTED_BOT_IDS:
+        return
+
+    await asyncio.sleep(1.0)
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+    actor_id = None
+    try:
+        r = await http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/audit-logs?action_type=28&limit=5", headers=headers)
+        if r.status_code == 200:
+            for entry in r.json().get('audit_log_entries', []):
+                if str(entry.get('target_id')) == bot_id:
+                    actor_id = str(entry.get('user_id'))
+                    break
+    except Exception as e:
+        logging.error(f"Bot-add audit check error: {e}")
+
+    if actor_id == OWNER_USER_ID:
+        await send_security_alert(
+            "🤖 Sunucuya Yeni Bot Eklendi (Kurucu Onaylı)",
+            f"Sunucu sahibi <@{OWNER_USER_ID}> tarafından <@{bot_id}> (`{bot_name}`) sunucuya eklendi.",
+            0x3498DB,
+            [{'name': 'Bot ID', 'value': f"`{bot_id}`", 'inline': True}],
+            http_client
+        )
+        return
+
+    # İzinsiz bot ekleme girişimi -> Botu at + ekleyen kişinin rollerini al
+    bot_res = await strip_member_roles_or_kick(bot_id, True, "İzinsiz bot ekleme engellendi", http_client)
+    actor_res = "Tespit edilemedi"
+    if actor_id and actor_id != OWNER_USER_ID:
+        actor_res = await strip_member_roles_or_kick(actor_id, False, "İzinsiz bot ekleme girişimi", http_client)
+
+    await send_security_alert(
+        "🚨 İZİNSİZ BOT EKLEME ENGELLENDİ!",
+        f"Güvenlik listesinde olmayan bir bot sunucuya eklendi ve anında müdahale edildi.",
+        0xE74C3C,
+        [
+            {'name': '🤖 Bot', 'value': f"`{bot_name}` (`{bot_id}`)\nİşlem: **{bot_res}**", 'inline': True},
+            {'name': '👤 Ekleyen Kişi', 'value': f"{f'<@{actor_id}>' if actor_id else 'Bilinmiyor'} (`{actor_id or '?'}`)\nİşlem: **{actor_res}**", 'inline': True}
+        ],
+        http_client
+    )
+
+async def check_anti_nuke(event_type, data, http_client: httpx.AsyncClient):
+    if event_type in ('CHANNEL_CREATE', 'CHANNEL_DELETE'):
+        if data.get('type') == 2 and data.get('parent_id') == CATEGORY_ID:
+            return  # TempVoice geçici oda oluşturma/silme normal işlem
+
+    audit_action_map = {
+        'CHANNEL_CREATE': 10,
+        'CHANNEL_DELETE': 12,
+        'GUILD_BAN_ADD': 22,
+        'GUILD_ROLE_CREATE': 30,
+        'GUILD_ROLE_DELETE': 32,
+        'WEBHOOKS_UPDATE': 50,
+    }
+    action_type = audit_action_map.get(event_type)
+    if not action_type:
+        return
+
+    await asyncio.sleep(0.8)
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+    actor_id = None
+    target_id = str(data.get('id') or data.get('user', {}).get('id') or data.get('channel_id') or '')
+    users_by_id = {}
+    try:
+        r = await http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/audit-logs?action_type={action_type}&limit=4", headers=headers)
+        if r.status_code == 200:
+            payload = r.json()
+            users_by_id = {str(u.get('id')): u for u in payload.get('users', [])}
+            for entry in payload.get('audit_log_entries', []):
+                eid = int(entry.get('id', 0))
+                ets = ((eid >> 22) + 1420070400000) / 1000.0
+                if time.time() - ets > 20:
+                    continue
+                if target_id and str(entry.get('target_id', '')) == target_id:
+                    actor_id = str(entry.get('user_id'))
+                    break
+                if not actor_id:
+                    actor_id = str(entry.get('user_id'))
+    except Exception as e:
+        logging.error(f"Anti-nuke audit error: {e}")
+        return
+
+    if not actor_id or actor_id in (OWNER_USER_ID, APPLICATION_ID):
+        return
+
+    # Webhook oluşturulursa izinsiz webhookları temizle (Streamcord hariç)
+    if event_type == 'WEBHOOKS_UPDATE' and actor_id not in ('375805687529209857',):
+        ch_id = data.get('channel_id')
+        if ch_id:
+            try:
+                wr = await http_client.get(f"https://discord.com/api/v10/channels/{ch_id}/webhooks", headers=headers)
+                if wr.status_code == 200:
+                    for wh in wr.json():
+                        if str(wh.get('user', {}).get('id', '')) == actor_id:
+                            await http_client.delete(
+                                f"https://discord.com/api/v10/webhooks/{wh['id']}",
+                                headers={**headers, 'X-Audit-Log-Reason': 'İzinsiz webhook engellendi'}
+                            )
+            except Exception:
+                pass
+
+    now = time.time()
+    dq = nuke_action_tracker[actor_id]
+    dq.append((now, event_type))
+    while dq and now - dq[0][0] > 15.0:
+        dq.popleft()
+
+    if len(dq) >= 2 and (now - nuke_cooldown_tracker.get(actor_id, 0.0) > 25.0):
+        nuke_cooldown_tracker[actor_id] = now
+        is_bot = bool(users_by_id.get(actor_id, {}).get('bot', False))
+        action_summary = ", ".join(ev for _, ev in dq)
+        result_txt = await strip_member_roles_or_kick(actor_id, is_bot, f"Anti-Nuke Koruması ({event_type})", http_client)
+        await send_security_alert(
+            "🚨 ANTI-NUKE MÜDAHALESİ!",
+            f"<@{actor_id}> (`{actor_id}`) kısa sürede **toplu yıkıcı işlem** yaptığı için güvenlik sistemi devreye girdi!",
+            0x992D22,
+            [
+                {'name': '⚡ Tespit Edilen İşlemler (15sn)', 'value': f"`{action_summary}`", 'inline': False},
+                {'name': '🛡️ Uygulanan Müdahale', 'value': f"**{result_txt}**", 'inline': False}
+            ],
+            http_client
+        )
+
+async def check_join_shield(uid, created_ts, http_client: httpx.AsyncClient):
+    global last_raid_alert_ts
+    now = time.time()
+    join_raid_tracker.append(now)
+    while join_raid_tracker and now - join_raid_tracker[0] > 15.0:
+        join_raid_tracker.popleft()
+
+    if len(join_raid_tracker) >= 6 and (now - last_raid_alert_ts > 30.0):
+        last_raid_alert_ts = now
+        await send_security_alert(
+            "🚨 ANTI-RAID UYARISI (Toplu Giriş Tespit Edildi)",
+            f"Son **15 saniyede {len(join_raid_tracker)} kullanıcı** sunucuya katıldı! Saldırı (Raid) ihtimaline karşı takip ediliyor.",
+            0xE67E22,
+            [{'name': 'Son Katılan Üye', 'value': f"<@{uid}> (`{uid}`)", 'inline': True}],
+            http_client
+        )
+
+    account_age_days = (now - created_ts) / 86400.0
+    if account_age_days < 3:
+        await send_security_alert(
+            "⚠️ Yeni Açılmış Hesap Katıldı",
+            f"<@{uid}> (`{uid}`) sunucuya katıldı ancak hesabı henüz **{max(0, int(account_age_days * 24))} saatlik**.",
+            0xF1C40F,
+            [{'name': 'Hesap Açılışı', 'value': f"<t:{created_ts}:F> (<t:{created_ts}:R>)", 'inline': False}],
+            http_client
+        )
+
+async def handle_message_security(msg, http_client: httpx.AsyncClient):
+    cid = str(msg.get('channel_id', ''))
+    if cid == LOG_CHANNEL_ID or msg.get('webhook_id'):
+        return
+    author = msg.get('author', {})
+    if author.get('bot'):
+        return
+    uid = str(author.get('id', ''))
+    if not uid or uid == OWNER_USER_ID:
+        return
+
+    member_roles = set(str(r) for r in msg.get('member', {}).get('roles', []))
+    if member_roles & STAFF_EXEMPT_ROLES:
+        return
+
+    mid = str(msg.get('id', ''))
+    content = msg.get('content', '') or ''
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+
+    # 1. Davet Linki Yedek Koruması
+    for m in INVITE_LINK_RE.finditer(content):
+        if m.group(1).lower() != 'egeva':
+            try:
+                await http_client.delete(f"https://discord.com/api/v10/channels/{cid}/messages/{mid}", headers=headers)
+            except Exception:
+                pass
+            await timeout_member(uid, 300, "İzinsiz Discord davet linki", http_client)
+            if time.time() - spam_cooldown_tracker.get(uid, 0.0) > 10.0:
+                spam_cooldown_tracker[uid] = time.time()
+                await send_security_alert(
+                    "🔗 İzinsiz Davet Linki Engellendi",
+                    f"<@{uid}> tarafından <#{cid}> kanalında paylaşılan davet linki silindi ve kullanıcıya **5 dk Timeout** uygulandı.",
+                    0xE74C3C,
+                    [{'name': 'İçerik', 'value': f"```{content[:250]}```", 'inline': False}],
+                    http_client
+                )
+            return
+
+    # 2. Toplu Etiket Yedek Koruması
+    mentions_count = len(msg.get('mentions', [])) + len(msg.get('mention_roles', []))
+    if mentions_count >= 5 or msg.get('mention_everyone'):
+        try:
+            await http_client.delete(f"https://discord.com/api/v10/channels/{cid}/messages/{mid}", headers=headers)
+        except Exception:
+            pass
+        await timeout_member(uid, 600, "Toplu etiket spamı", http_client)
+        if time.time() - spam_cooldown_tracker.get(uid, 0.0) > 10.0:
+            spam_cooldown_tracker[uid] = time.time()
+            await send_security_alert(
+                "📢 Toplu Etiket Engellendi",
+                f"<@{uid}> (<#{cid}>) toplu etiket attığı için mesajı silindi ve **10 dk Timeout** uygulandı.",
+                0xE74C3C,
+                [{'name': 'Etiket Sayısı', 'value': str(mentions_count), 'inline': True}],
+                http_client
+            )
+        return
+
+    # 3. Anti-Flood / Tekrarlayan Mesaj Spam Koruması
+    now = time.time()
+    dq = spam_msg_tracker[uid]
+    norm_txt = content.strip().lower()
+    dq.append((now, mid, cid, norm_txt))
+    while dq and now - dq[0][0] > 8.0:
+        dq.popleft()
+
+    recent_6s = [x for x in dq if now - x[0] <= 5.5]
+    repeat_cnt = sum(1 for x in dq if norm_txt and len(norm_txt) >= 3 and x[3] == norm_txt)
+
+    if len(recent_6s) >= 5 or repeat_cnt >= 3:
+        if now - spam_cooldown_tracker.get(uid, 0.0) > 15.0:
+            spam_cooldown_tracker[uid] = now
+            await timeout_member(uid, 600, "Chat Flood / Spam Koruması", http_client)
+            for _, smid, scid, _ in list(dq):
+                try:
+                    await http_client.delete(f"https://discord.com/api/v10/channels/{scid}/messages/{smid}", headers=headers)
+                except Exception:
+                    pass
+            dq.clear()
+            await send_security_alert(
+                "⚡ Chat Spam / Flood Engellendi",
+                f"<@{uid}> (<#{cid}>) hızlı/tekrarlı spam mesaj gönderdiği için mesajları silindi ve **10 dk Timeout** uygulandı.",
+                0xE67E22,
+                [{'name': 'Sebep', 'value': 'Tekrarlı mesaj spamı' if repeat_cnt >= 3 else 'Hızlı mesaj floodu', 'inline': True}],
+                http_client
+            )
+
 async def handle_member_join(data, http_client: httpx.AsyncClient):
     user = data.get('user', {})
     uid = user.get('id', '0')
+    if user.get('bot'):
+        asyncio.create_task(guard_unauthorized_bot_add(user, http_client))
     username = user.get('username', 'Bilinmeyen')
     display_name = data.get('nick') or user.get('global_name') or username
     avatar_url = get_avatar_url(user)
@@ -267,6 +602,8 @@ async def handle_member_join(data, http_client: httpx.AsyncClient):
             pass
             
     created_ts = get_account_created_timestamp(uid)
+    if not user.get('bot'):
+        asyncio.create_task(check_join_shield(uid, created_ts, http_client))
     headers = {'Authorization': f'Bot {BOT_TOKEN}'}
     used_invite_info = "🌟 **Özel Sunucu Bağlantısı** (`discord.gg/egeva`)"
     
@@ -915,8 +1252,11 @@ async def gateway_loop():
                                             asyncio.create_task(check_and_delete_empty_channel(old_cid, http_client))
                                 elif t == 'MESSAGE_CREATE':
                                     cache_message(d)
+                                    asyncio.create_task(handle_message_security(d, http_client))
                                     if d.get('attachments'):
                                         asyncio.create_task(precache_attachments(d['id'], d['attachments'], http_client))
+                                elif t in ('CHANNEL_CREATE', 'CHANNEL_DELETE', 'GUILD_ROLE_CREATE', 'GUILD_ROLE_DELETE', 'GUILD_BAN_ADD', 'WEBHOOKS_UPDATE'):
+                                    asyncio.create_task(check_anti_nuke(t, d, http_client))
                                 elif t == 'MESSAGE_UPDATE':
                                     asyncio.create_task(handle_message_update(d, http_client))
                                 elif t == 'MESSAGE_DELETE':
