@@ -49,6 +49,7 @@ FALLBACK_INTENTS = 1 | 4 | 128 | 512 | 32768
 
 # --- Sunucu Güvenlik Yapılandırması ---
 OWNER_USER_ID = '982357125672095774'  # Sunucu Sahibi (Muaf)
+AUTO_JOIN_ROLE_ID = '1402741487137194135'  # Milletin Efendisi (Otomatik yeni üye rolü)
 STAFF_EXEMPT_ROLES = {'1402731079508426752', '1402739998486433922'}  # VA, ♡
 TRUSTED_BOT_IDS = {
     '1492202181145923694',  # Egeva Bot
@@ -602,9 +603,16 @@ async def handle_member_join(data, http_client: httpx.AsyncClient):
             pass
             
     created_ts = get_account_created_timestamp(uid)
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
     if not user.get('bot'):
         asyncio.create_task(check_join_shield(uid, created_ts, http_client))
-    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+        try:
+            await http_client.put(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}/roles/{AUTO_JOIN_ROLE_ID}",
+                headers={**headers, 'X-Audit-Log-Reason': 'AutoRole'}
+            )
+        except Exception as re_err:
+            logging.error(f"AutoRole assign error for {uid}: {re_err}")
     used_invite_info = "🌟 **Özel Sunucu Bağlantısı** (`discord.gg/egeva`)"
     
     try:
@@ -618,8 +626,9 @@ async def handle_member_join(data, http_client: httpx.AsyncClient):
                 old_uses = cached_invites.get(code, {}).get('uses', 0)
                 if cur_uses > old_uses:
                     inviter = inv.get('inviter', {})
+                    inviter_id = inviter.get('id', '0')
                     inviter_name = inviter.get('global_name') or inviter.get('username') or 'Kullanıcı'
-                    used_invite_info = f"📨 <@{inviter.get('id')}> (`{inviter_name}`)\n└ Davet Kodu: `{code}` • Toplam Davet: **{cur_uses}**"
+                    used_invite_info = f"📨 [**@{inviter_name}**](https://discord.com/users/{inviter_id})\n└ Davet Kodu: `{code}` • Toplam Davet: **{cur_uses}**"
                     found = True
                     cached_invites[code] = {'uses': cur_uses, 'inviter': inviter}
                     break
@@ -642,13 +651,14 @@ async def handle_member_join(data, http_client: httpx.AsyncClient):
     except Exception:
         pass
 
+    profile_link = f"[**@{display_name}**](https://discord.com/users/{uid})"
     embed = {
         'title': '👋 Aramıza Hoş Geldin!',
         'color': 0x57F287,
         'thumbnail': {'url': avatar_url},
-        'description': f"Aramıza hoş geldin <@{uid}>! Seninle birlikte **{member_count}** kişi olduk! 🎉",
+        'description': f"Aramıza hoş geldin {profile_link}! Seninle birlikte **{member_count}** kişi olduk! 🎉",
         'fields': [
-            {'name': '👤 Kullanıcı:', 'value': f"<@{uid}> (`{display_name}`)", 'inline': True},
+            {'name': '👤 Kullanıcı:', 'value': f"{profile_link}\n(`@{username}`)", 'inline': True},
             {'name': '🆔 Kullanıcı ID:', 'value': f"`{uid}`", 'inline': True},
             {'name': '🕒 Katılma Zamanı:', 'value': f"<t:{joined_ts}:f>\n(<t:{joined_ts}:R>)", 'inline': True},
             {'name': '📅 Hesap Oluşturulma:', 'value': f"<t:{created_ts}:f>\n(<t:{created_ts}:R>)", 'inline': True},
@@ -662,7 +672,8 @@ async def handle_member_join(data, http_client: httpx.AsyncClient):
 async def handle_member_leave(data, http_client: httpx.AsyncClient):
     user = data.get('user', {})
     uid = user.get('id', '0')
-    display_name = user.get('global_name') or user.get('username', 'Bilinmeyen')
+    username = user.get('username', 'Bilinmeyen')
+    display_name = user.get('global_name') or username
     avatar_url = get_avatar_url(user)
     now_ts = int(time.time())
     headers = {'Authorization': f'Bot {BOT_TOKEN}'}
@@ -674,13 +685,14 @@ async def handle_member_leave(data, http_client: httpx.AsyncClient):
     except Exception:
         pass
 
+    profile_link = f"[**@{display_name}**](https://discord.com/users/{uid})"
     embed = {
         'title': '🚪 Bir Üye Sunucudan Ayrıldı',
         'color': 0xED4245,
         'thumbnail': {'url': avatar_url},
-        'description': f"<@{uid}> (`{display_name}`) sunucudan ayrıldı. Kalan üye sayısı: **{member_count}**",
+        'description': f"{profile_link} (`@{username}`) sunucudan ayrıldı. Kalan üye sayısı: **{member_count}**",
         'fields': [
-            {'name': '👤 Kullanıcı:', 'value': f"<@{uid}> (`{display_name}`)", 'inline': True},
+            {'name': '👤 Kullanıcı:', 'value': f"{profile_link}\n(`@{username}`)", 'inline': True},
             {'name': '🆔 Kullanıcı ID:', 'value': f"`{uid}`", 'inline': True},
             {'name': '🕒 Ayrılma Saati:', 'value': f"<t:{now_ts}:f> (<t:{now_ts}:R>)", 'inline': False}
         ],
