@@ -210,7 +210,7 @@ async def warm_cache(http_client: httpx.AsyncClient):
                         cache_message(m)
             except Exception:
                 pass
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.25)
     except Exception as e:
         logging.error(f"Cache warming error: {e}")
 
@@ -1175,6 +1175,9 @@ async def handle_interaction(d, http_client: httpx.AsyncClient):
 
 # --- Render Uyanık Tutucu Web Sunucusu ---
 
+BOT_PROXY_URL = os.environ.get('BOT_PROXY_URL', 'https://egeva.tr/api/bot_proxy.php')
+BOT_PROXY_SECRET = os.environ.get('BOT_PROXY_SECRET', 'egv_b0t_pr0xy_9f3a8c72e1d4')
+
 GATEWAY_STATE = {
     "connected": False,
     "last_ready_ts": 0.0,
@@ -1182,8 +1185,58 @@ GATEWAY_STATE = {
     "last_ack_ts": 0.0,
     "intents": 0,
     "reconnects": 0,
+    "proxy_fallbacks": 0,
     "last_error": "",
 }
+
+
+class ResilientDiscordClient(httpx.AsyncClient):
+    """Render paylasimli IP'den Discord 429 yediginde otomatik retry + egeva.tr temiz IP proxy fallback uygular."""
+
+    async def request(self, method, url, *args, **kwargs):
+        resp = await super().request(method, url, *args, **kwargs)
+        url_str = str(url)
+        if not url_str.startswith("https://discord.com/api/v10/"):
+            return resp
+
+        if resp.status_code in (429, 403):
+            has_files = bool(kwargs.get("files") or kwargs.get("data"))
+            if not has_files and BOT_PROXY_URL:
+                path = url_str[len("https://discord.com"):]
+                headers_in = kwargs.get("headers") or {}
+                audit_reason = None
+                for hk, hv in headers_in.items():
+                    if str(hk).lower() == "x-audit-log-reason":
+                        audit_reason = str(hv)
+                proxy_payload = {
+                    "method": str(method).upper(),
+                    "path": path,
+                    "json": kwargs.get("json"),
+                    "audit_reason": audit_reason,
+                }
+                try:
+                    GATEWAY_STATE["proxy_fallbacks"] += 1
+                    p_resp = await super().post(
+                        BOT_PROXY_URL,
+                        headers={"X-Bot-Proxy-Key": BOT_PROXY_SECRET},
+                        json=proxy_payload,
+                        timeout=20.0,
+                    )
+                    if p_resp.status_code not in (429, 502, 503):
+                        return p_resp
+                except Exception as px_err:
+                    logging.warning(f"Bot proxy fallback error: {px_err}")
+
+            if resp.status_code == 429:
+                retry_after = 2.0
+                try:
+                    retry_after = min(float(resp.headers.get("Retry-After") or resp.json().get("retry_after", 2.0)), 5.0)
+                except Exception:
+                    pass
+                await asyncio.sleep(max(0.5, retry_after))
+                resp = await super().request(method, url, *args, **kwargs)
+        return resp
+
 
 async def handle_health_check(request):
     now = time.time()
@@ -1197,6 +1250,7 @@ async def handle_health_check(request):
             "last_event_age_sec": ev_age,
             "last_ack_age_sec": ack_age,
             "reconnects": GATEWAY_STATE["reconnects"],
+            "proxy_fallbacks": GATEWAY_STATE["proxy_fallbacks"],
             "last_error": GATEWAY_STATE["last_error"],
         }, ensure_ascii=False),
         content_type="application/json"
@@ -1233,11 +1287,10 @@ async def gateway_loop():
     # 1. Web sunucusunu başlat (Render sağlık kontrolü için)
     await start_web_server()
 
-    async with httpx.AsyncClient(timeout=15.0) as http_client:
+    async with ResilientDiscordClient(timeout=20.0) as http_client:
         await warm_cache(http_client)
         await refresh_invites(http_client)
         await cleanup_orphaned_voice_channels(http_client)
-        await catchup_missed_joins(http_client)
         await sync_slash_commands(http_client)
 
 
