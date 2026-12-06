@@ -1563,7 +1563,12 @@ async def gateway_loop():
                         "d": {
                             "token": BOT_TOKEN,
                             "intents": current_intents,
-                            "properties": {"os": "linux", "browser": "egeva_cloud", "device": "egeva_cloud"}
+                            "properties": {"os": "linux", "browser": "egeva_cloud", "device": "egeva_cloud"},
+                            "presence": {
+                                "activities": [{"name": "egeva.tr • Dead by Daylight", "type": 0}],
+                                "status": "online",
+                                "afk": False
+                            }
                         }
                     }
                     await asyncio.wait_for(ws.send(json.dumps(identify)), timeout=15.0)
