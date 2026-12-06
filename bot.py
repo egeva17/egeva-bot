@@ -704,7 +704,7 @@ async def handle_member_leave(data, http_client: httpx.AsyncClient):
 async def catchup_missed_joins(http_client: httpx.AsyncClient):
     headers = {'Authorization': f'Bot {BOT_TOKEN}'}
     try:
-        msgs_resp = await http_client.get(f"https://discord.com/api/v10/channels/{GELEN_GIDEN_CHANNEL_ID}/messages?limit=35", headers=headers)
+        msgs_resp = await http_client.get(f"https://discord.com/api/v10/channels/{GELEN_GIDEN_CHANNEL_ID}/messages?limit=50", headers=headers)
         welcomed_ids = set()
         if msgs_resp.status_code == 200:
             for m in msgs_resp.json():
@@ -712,26 +712,41 @@ async def catchup_missed_joins(http_client: httpx.AsyncClient):
                     for f in e.get('fields', []):
                         if 'ID' in f.get('name', ''):
                             welcomed_ids.add(f.get('value', '').replace('`', '').strip())
-                    for match in re.findall(r'<@(\d+)>', e.get('description', '')):
-                        welcomed_ids.add(match)
+                    for match in re.findall(r'<@!?(\d+)>|discord\.com/users/(\d+)', e.get('description', '')):
+                        uid_m = match[0] or match[1]
+                        if uid_m:
+                            welcomed_ids.add(uid_m)
 
-        audit_resp = await http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/audit-logs?action_type=25&limit=15", headers=headers)
-        if audit_resp.status_code != 200:
-            return
+        # Son 48 saatte katılıp gelen-giden mesajı veya AutoRole'ü kaçan gerçek üyeleri tara
+        missed_members = []
+        mem_resp = await http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/members?limit=1000", headers=headers)
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        if mem_resp.status_code == 200:
+            members = mem_resp.json()
+            for m in members:
+                u = m.get('user', {})
+                uid = u.get('id')
+                if not uid or u.get('bot'):
+                    continue
+                jraw = m.get('joined_at')
+                if not jraw:
+                    continue
+                try:
+                    jdt = datetime.datetime.fromisoformat(jraw.replace('Z', '+00:00'))
+                    age_hours = (now_utc - jdt).total_seconds() / 3600.0
+                except Exception:
+                    continue
+                if age_hours <= 48 and uid not in welcomed_ids:
+                    missed_members.append((jdt, m))
 
-        missed_users = []
-        for e in audit_resp.json().get('audit_log_entries', []):
-            if e.get('reason') == 'AutoRole':
-                target_id = e.get('target_id')
-                if target_id and target_id not in welcomed_ids and target_id not in missed_users:
-                    missed_users.append(target_id)
-
-        for uid in reversed(missed_users):
-            m_resp = await http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}", headers=headers)
-            if m_resp.status_code == 200:
-                await handle_member_join(m_resp.json(), http_client)
-                welcomed_ids.add(uid)
-                await asyncio.sleep(1.0)
+        missed_members.sort(key=lambda x: x[0])
+        if missed_members:
+            logging.info(f"[Catchup] Kaçırılan {len(missed_members)} üye bulundu, gelen-giden ve rol tamamlanıyor...")
+        for _jdt, member_obj in missed_members:
+            uid = member_obj.get('user', {}).get('id')
+            await handle_member_join(member_obj, http_client)
+            welcomed_ids.add(uid)
+            await asyncio.sleep(1.2)
     except Exception as ex:
         logging.error(f"Catchup scanner error: {ex}")
 
@@ -1160,8 +1175,32 @@ async def handle_interaction(d, http_client: httpx.AsyncClient):
 
 # --- Render Uyanık Tutucu Web Sunucusu ---
 
+GATEWAY_STATE = {
+    "connected": False,
+    "last_ready_ts": 0.0,
+    "last_event_ts": 0.0,
+    "last_ack_ts": 0.0,
+    "intents": 0,
+    "reconnects": 0,
+    "last_error": "",
+}
+
 async def handle_health_check(request):
-    return web.Response(text="Egeva Bot is running 24/7 on Render! Status: OK")
+    now = time.time()
+    ev_age = round(now - GATEWAY_STATE["last_event_ts"], 1) if GATEWAY_STATE["last_event_ts"] else -1
+    ack_age = round(now - GATEWAY_STATE["last_ack_ts"], 1) if GATEWAY_STATE["last_ack_ts"] else -1
+    return web.Response(
+        text=json.dumps({
+            "status": "OK",
+            "gateway_connected": GATEWAY_STATE["connected"],
+            "intents": GATEWAY_STATE["intents"],
+            "last_event_age_sec": ev_age,
+            "last_ack_age_sec": ack_age,
+            "reconnects": GATEWAY_STATE["reconnects"],
+            "last_error": GATEWAY_STATE["last_error"],
+        }, ensure_ascii=False),
+        content_type="application/json"
+    )
 
 async def keep_awake_pinger():
     """Render free tier'ın uykuya dalmasını engellemek için her 9 dakikada bir HTTP isteği atar."""
@@ -1210,11 +1249,15 @@ async def gateway_loop():
 
         while True:
             try:
+                GATEWAY_STATE["connected"] = False
+                GATEWAY_STATE["intents"] = current_intents
                 logging.info(f"Connecting to Discord Gateway WebSocket (Intents: {current_intents})...")
                 async with websockets.connect(uri, max_size=25_000_000, ping_interval=20, ping_timeout=20) as ws:
-                    hello = await ws.recv()
+                    hello = await asyncio.wait_for(ws.recv(), timeout=20.0)
                     hello_data = json.loads(hello)
                     heartbeat_interval = hello_data['d']['heartbeat_interval'] / 1000.0
+                    GATEWAY_STATE["last_ack_ts"] = time.time()
+                    GATEWAY_STATE["last_event_ts"] = time.time()
 
                     identify = {
                         "op": 2,
@@ -1224,22 +1267,46 @@ async def gateway_loop():
                             "properties": {"os": "linux", "browser": "egeva_cloud", "device": "egeva_cloud"}
                         }
                     }
-                    await ws.send(json.dumps(identify))
+                    await asyncio.wait_for(ws.send(json.dumps(identify)), timeout=15.0)
                     backoff = 2
 
                     async def heartbeat():
                         while True:
                             await asyncio.sleep(heartbeat_interval)
-                            await ws.send(json.dumps({"op": 1, "d": None}))
+                            try:
+                                await asyncio.wait_for(ws.send(json.dumps({"op": 1, "d": None})), timeout=10.0)
+                            except Exception as hb_err:
+                                logging.warning(f"Heartbeat send failed, closing zombie ws: {hb_err}")
+                                try:
+                                    await ws.close()
+                                except Exception:
+                                    pass
+                                break
 
                     hb_task = asyncio.create_task(heartbeat())
+                    recv_timeout = max(heartbeat_interval * 2.5, 95.0)
                     try:
-                        async for raw_msg in ws:
+                        while True:
+                            raw_msg = await asyncio.wait_for(ws.recv(), timeout=recv_timeout)
+                            GATEWAY_STATE["last_event_ts"] = time.time()
                             event = json.loads(raw_msg)
                             op, t, d = event.get('op'), event.get('t'), event.get('d')
-                            if op == 0:
+                            if op == 11:
+                                GATEWAY_STATE["last_ack_ts"] = time.time()
+                            elif op == 7:
+                                logging.info("Discord requested RECONNECT (op 7). Reconnecting...")
+                                break
+                            elif op == 9:
+                                logging.warning("Discord sent INVALID_SESSION (op 9). Reconnecting...")
+                                await asyncio.sleep(2)
+                                break
+                            elif op == 0:
                                 if t == 'READY':
+                                    GATEWAY_STATE["connected"] = True
+                                    GATEWAY_STATE["last_ready_ts"] = time.time()
+                                    GATEWAY_STATE["last_error"] = ""
                                     logging.info(f"✅ Gateway READY as {d.get('user', {}).get('username')} (ID: {d.get('user', {}).get('id')})")
+                                    asyncio.create_task(catchup_missed_joins(http_client))
                                 elif t == 'GUILD_CREATE':
                                     for vs in d.get('voice_states', []):
                                         voice_states[vs['user_id']] = vs['channel_id']
@@ -1276,9 +1343,13 @@ async def gateway_loop():
                                 elif t == 'INTERACTION_CREATE':
                                     asyncio.create_task(handle_interaction(d, http_client))
                     finally:
+                        GATEWAY_STATE["connected"] = False
                         hb_task.cancel()
 
             except websockets.exceptions.ConnectionClosedError as cce:
+                GATEWAY_STATE["connected"] = False
+                GATEWAY_STATE["reconnects"] += 1
+                GATEWAY_STATE["last_error"] = str(cce)
                 if cce.rcvd and cce.rcvd.code == 4014:
                     if current_intents == FULL_INTENTS:
                         current_intents = FALLBACK_INTENTS
@@ -1288,6 +1359,9 @@ async def gateway_loop():
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 1.5, 30)
             except Exception as e:
+                GATEWAY_STATE["connected"] = False
+                GATEWAY_STATE["reconnects"] += 1
+                GATEWAY_STATE["last_error"] = repr(e)
                 logging.error(f"Gateway error: {e}. Reconnecting in {backoff}s...")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 1.5, 30)
