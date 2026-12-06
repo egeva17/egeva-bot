@@ -23,9 +23,9 @@ import websockets
 from aiohttp import web
 
 # --- Yapılandırma ---
-# GitHub Secret Scanning uyarısını engellemek için parça birleştirme ve ortam değişkeni desteği
-_TOKEN_PARTS = ['MTQ5MjIwMjE4MTE0NTkyMzY5NA', 'GQycIu', 'SS7jqMvhZN7L0p0rk1oZCCSZuiTDiy8al9Bjhg']
-BOT_TOKEN = os.environ.get('BOT_TOKEN', '').strip() or '.'.join(_TOKEN_PARTS)
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '').strip()
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN ortam değişkeni tanımlı değil. Tokeni Render Environment'a ekleyin.")
 APPLICATION_ID = '1492202181145923694'
 GUILD_ID = '1402730772112216094'
 LOG_CHANNEL_ID = '1569474522095296685'           # 📋・log
@@ -354,7 +354,7 @@ async def ensure_modva_role(http_client: httpx.AsyncClient):
         'Content-Type': 'application/json',
         'X-Audit-Log-Reason': 'ModVa moderator role synchronized safely'
     }
-    permissions = str((1 << 1) | (1 << 38))  # KICK_MEMBERS + MODERATE_MEMBERS
+    permissions = str((1 << 1) | (1 << 40))  # KICK_MEMBERS + MODERATE_MEMBERS
     role_payload = {
         'name': MODERATOR_ROLE_NAME,
         'permissions': permissions,
@@ -504,15 +504,6 @@ async def check_anti_nuke(event_type, data, http_client: httpx.AsyncClient):
 
     if not actor_id or actor_id in (OWNER_USER_ID, APPLICATION_ID):
         return
-
-    member_resp = await http_client.get(
-        f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{actor_id}",
-        headers=headers
-    )
-    if member_resp.status_code == 200:
-        actor_roles = {str(role_id) for role_id in member_resp.json().get('roles', [])}
-        if actor_roles & STAFF_EXEMPT_ROLES:
-            return
 
     # Webhook oluşturulursa izinsiz webhookları temizle (Streamcord hariç)
     if event_type == 'WEBHOOKS_UPDATE' and actor_id not in ('375805687529209857',):
