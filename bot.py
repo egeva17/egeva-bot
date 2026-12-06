@@ -399,19 +399,28 @@ async def ensure_modva_role(http_client: httpx.AsyncClient):
 
     STAFF_EXEMPT_ROLES.add(role_id)
 
-    bot_member_resp = await http_client.get(
-        f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{APPLICATION_ID}",
-        headers=headers
-    )
-    if bot_member_resp.status_code == 200:
-        bot_role_ids = {str(role_id) for role_id in bot_member_resp.json().get('roles', [])}
-        bot_positions = [role['position'] for role in roles if str(role['id']) in bot_role_ids]
-        if bot_positions:
-            role_resp = await http_client.patch(
-                f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles",
-                headers=headers,
-                json=[{'id': role_id, 'position': max(1, max(bot_positions) - 1)}]
-            )
+    va_role = next((r for r in roles if str(r.get('id')) == '1402731079508426752'), None)
+    if va_role:
+        target_pos = max(1, int(va_role.get('position', 138)) - 1)
+        await http_client.patch(
+            f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles",
+            headers=headers,
+            json=[{'id': role_id, 'position': target_pos}]
+        )
+    else:
+        bot_member_resp = await http_client.get(
+            f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{APPLICATION_ID}",
+            headers=headers
+        )
+        if bot_member_resp.status_code == 200:
+            bot_role_ids = {str(rid) for rid in bot_member_resp.json().get('roles', [])}
+            bot_positions = [role['position'] for role in roles if str(role['id']) in bot_role_ids]
+            if bot_positions:
+                await http_client.patch(
+                    f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles",
+                    headers=headers,
+                    json=[{'id': role_id, 'position': max(1, max(bot_positions) - 1)}]
+                )
 
     return role_id, "ModVa rolü oluşturuldu/güncellendi"
 
@@ -469,6 +478,7 @@ async def check_anti_nuke(event_type, data, http_client: httpx.AsyncClient):
     audit_action_map = {
         'CHANNEL_CREATE': 10,
         'CHANNEL_DELETE': 12,
+        'MEMBER_KICK': 20,
         'GUILD_BAN_ADD': 22,
         'GUILD_ROLE_CREATE': 30,
         'GUILD_ROLE_DELETE': 32,
@@ -1606,6 +1616,7 @@ async def gateway_loop():
                                     asyncio.create_task(handle_member_join(d, http_client))
                                 elif t == 'GUILD_MEMBER_REMOVE':
                                     asyncio.create_task(handle_member_leave(d, http_client))
+                                    asyncio.create_task(check_anti_nuke('MEMBER_KICK', d, http_client))
                                 elif t in ('INVITE_CREATE', 'INVITE_DELETE'):
                                     asyncio.create_task(refresh_invites(http_client))
                                 elif t == 'VOICE_STATE_UPDATE':
