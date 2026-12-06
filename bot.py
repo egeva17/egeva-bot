@@ -51,6 +51,10 @@ FALLBACK_INTENTS = 1 | 4 | 128 | 512 | 32768
 OWNER_USER_ID = '982357125672095774'  # Sunucu Sahibi (Muaf)
 AUTO_JOIN_ROLE_ID = '1402741487137194135'  # Milletin Efendisi (Otomatik yeni üye rolü)
 STAFF_EXEMPT_ROLES = {'1402731079508426752', '1402739998486433922'}  # VA, ♡
+MODERATOR_ROLE_NAME = 'ModVa'
+MODERATOR_ROLE_ID = os.environ.get('MODERATOR_ROLE_ID', '').strip()
+if MODERATOR_ROLE_ID:
+    STAFF_EXEMPT_ROLES.add(MODERATOR_ROLE_ID)
 TRUSTED_BOT_IDS = {
     '1492202181145923694',  # Egeva Bot
     '282859044593598464',   # ProBot
@@ -343,6 +347,74 @@ async def strip_member_roles_or_kick(uid, is_bot, reason, http_client: httpx.Asy
         logging.error(f"Neutralize error for {uid}: {e}")
     return ", ".join(actions_done) if actions_done else "Yetki Sınırı Nedeniyle Manuel Kontrol Gerekli"
 
+async def ensure_modva_role(http_client: httpx.AsyncClient):
+    """Least-privilege moderator role: kick and timeout only."""
+    headers = {
+        'Authorization': f'Bot {BOT_TOKEN}',
+        'Content-Type': 'application/json',
+        'X-Audit-Log-Reason': 'ModVa moderator role synchronized safely'
+    }
+    permissions = str((1 << 1) | (1 << 38))  # KICK_MEMBERS + MODERATE_MEMBERS
+    role_payload = {
+        'name': MODERATOR_ROLE_NAME,
+        'permissions': permissions,
+        'color': 0x5865F2,
+        'colors': {
+            'primary_color': 0x5865F2,
+            'secondary_color': 0xEB459E,
+            'tertiary_color': None
+        },
+        'hoist': True,
+        'mentionable': False,
+    }
+
+    roles_resp = await http_client.get(
+        f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles",
+        headers=headers
+    )
+    if roles_resp.status_code != 200:
+        return None, f"Rol listesi alınamadı (HTTP {roles_resp.status_code})"
+
+    roles = roles_resp.json()
+    mod_role = next((role for role in roles if role.get('name') == MODERATOR_ROLE_NAME), None)
+    if mod_role:
+        role_id = str(mod_role['id'])
+        role_resp = await http_client.patch(
+            f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles/{role_id}",
+            headers=headers,
+            json=role_payload
+        )
+    else:
+        role_resp = await http_client.post(
+            f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles",
+            headers=headers,
+            json=role_payload
+        )
+        if role_resp.status_code in (200, 201):
+            mod_role = role_resp.json()
+            role_id = str(mod_role['id'])
+
+    if role_resp.status_code not in (200, 201):
+        return None, f"Rol oluşturulamadı/güncellenemedi (HTTP {role_resp.status_code})"
+
+    STAFF_EXEMPT_ROLES.add(role_id)
+
+    bot_member_resp = await http_client.get(
+        f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{APPLICATION_ID}",
+        headers=headers
+    )
+    if bot_member_resp.status_code == 200:
+        bot_role_ids = {str(role_id) for role_id in bot_member_resp.json().get('roles', [])}
+        bot_positions = [role['position'] for role in roles if str(role['id']) in bot_role_ids]
+        if bot_positions:
+            role_resp = await http_client.patch(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles",
+                headers=headers,
+                json=[{'id': role_id, 'position': max(1, max(bot_positions) - 1)}]
+            )
+
+    return role_id, "ModVa rolü oluşturuldu/güncellendi"
+
 async def guard_unauthorized_bot_add(user, http_client: httpx.AsyncClient):
     bot_id = str(user.get('id', '0'))
     bot_name = user.get('username', 'Bilinmeyen Bot')
@@ -432,6 +504,15 @@ async def check_anti_nuke(event_type, data, http_client: httpx.AsyncClient):
 
     if not actor_id or actor_id in (OWNER_USER_ID, APPLICATION_ID):
         return
+
+    member_resp = await http_client.get(
+        f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{actor_id}",
+        headers=headers
+    )
+    if member_resp.status_code == 200:
+        actor_roles = {str(role_id) for role_id in member_resp.json().get('roles', [])}
+        if actor_roles & STAFF_EXEMPT_ROLES:
+            return
 
     # Webhook oluşturulursa izinsiz webhookları temizle (Streamcord hariç)
     if event_type == 'WEBHOOKS_UPDATE' and actor_id not in ('375805687529209857',):
@@ -923,12 +1004,12 @@ async def fetch_user_info(user_id: str, http_client: httpx.AsyncClient):
     return {}
 
 async def sync_slash_commands(http_client: httpx.AsyncClient):
-    """Guild slash komutlarını (/ban ve /kick) Discord API'ye kaydeder/günceller."""
+    """Guild slash komutlarını güvenli izinlerle Discord API'ye kaydeder/günceller."""
     commands = [
         {
             "name": "kick",
-            "description": "Bir üyeyi sunucudan atar (Sadece Yöneticiler).",
-            "default_member_permissions": "8",
+            "description": "Bir üyeyi sunucudan atar.",
+            "default_member_permissions": "2",
             "dm_permission": False,
             "options": [
                 {
@@ -947,8 +1028,8 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
         },
         {
             "name": "ban",
-            "description": "Kullanıcıyı sunucudan yasaklar (IP Ban) (Sadece Yöneticiler).",
-            "default_member_permissions": "8",
+            "description": "Kullanıcıyı sunucudan yasaklar.",
+            "default_member_permissions": "4",
             "dm_permission": False,
             "options": [
                 {
@@ -981,6 +1062,47 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
                     ]
                 }
             ]
+        },
+        {
+            "name": "timeout",
+            "description": "Bir üyeyi geçici olarak susturur.",
+            "default_member_permissions": "1099511627776",
+            "dm_permission": False,
+            "options": [
+                {
+                    "name": "kullanici",
+                    "description": "Susturulacak kullanıcı",
+                    "type": 6,
+                    "required": True
+                },
+                {
+                    "name": "dakika",
+                    "description": "Susturma süresi",
+                    "type": 4,
+                    "required": True,
+                    "choices": [
+                        {"name": "5 dakika", "value": 5},
+                        {"name": "10 dakika", "value": 10},
+                        {"name": "30 dakika", "value": 30},
+                        {"name": "1 saat", "value": 60},
+                        {"name": "1 gün", "value": 1440},
+                        {"name": "3 gün", "value": 4320},
+                        {"name": "7 gün", "value": 10080}
+                    ]
+                },
+                {
+                    "name": "sebep",
+                    "description": "Susturma sebebi",
+                    "type": 3,
+                    "required": False
+                }
+            ]
+        },
+        {
+            "name": "modva-role-kur",
+            "description": "ModVa moderatör rolünü güvenli ayarlarla oluşturur veya günceller.",
+            "default_member_permissions": "8",
+            "dm_permission": False
         }
     ]
     url = f"https://discord.com/api/v10/applications/{APPLICATION_ID}/guilds/{GUILD_ID}/commands"
@@ -988,7 +1110,7 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
     try:
         r = await http_client.put(url, headers=headers, json=commands, timeout=12.0)
         if r.status_code in (200, 201):
-            logging.info("✅ Slash komutları (/ban, /kick) başarıyla Discord'a senkronize edildi!")
+            logging.info("✅ Slash komutları (/ban, /kick, /timeout, /modva-role-kur) Discord'a senkronize edildi!")
         else:
             logging.error(f"❌ Slash komut senkronizasyon hatası: {r.status_code} - {r.text}")
     except Exception as e:
@@ -1110,7 +1232,7 @@ async def handle_ban_command(d, opt_dict, resolved_users, mod_id, mod_name, http
         resp = await http_client.put(url, headers=headers, json=payload, timeout=12.0)
         if resp.status_code in (200, 201, 204):
             embed = {
-                'title': '🔨 Bir Kullanıcı Sunucudan Yasaklandı (Ban & IP Ban)',
+                'title': '🔨 Bir Kullanıcı Sunucudan Yasaklandı',
                 'color': 0xED4245,
                 'thumbnail': {'url': target_avatar},
                 'fields': [
@@ -1118,10 +1240,9 @@ async def handle_ban_command(d, opt_dict, resolved_users, mod_id, mod_name, http
                     {'name': '🆔 Kullanıcı ID:', 'value': f"`{target_id}`", 'inline': True},
                     {'name': '🛡️ Yetkili (Moderatör):', 'value': f"<@{mod_id}> (`{mod_name}`)", 'inline': False},
                     {'name': '📝 Yasaklanma Sebebi:', 'value': f"{reason}", 'inline': False},
-                    {'name': '🌐 IP Ban Durumu:', 'value': "🔒 **Aktif** (Discord bu kullanıcının IP adresini de otomatik engelledi; aynı IP üzerinden yeni hesap açıp bu sunucuya katılamaz).", 'inline': False},
                     {'name': '🗑️ Mesaj Temizleme:', 'value': f"{delete_desc}", 'inline': True}
                 ],
-                'footer': {'text': 'Egeva Moderasyon Sistemi • IP Ban Koruması'},
+                'footer': {'text': 'Egeva Moderasyon Sistemi'},
                 'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat()
             }
             await edit_original_interaction(http_client, i_token, embeds=[embed])
@@ -1137,6 +1258,82 @@ async def handle_ban_command(d, opt_dict, resolved_users, mod_id, mod_name, http
     except Exception as e:
         logging.error(f"[Ban] Error: {e}")
         await edit_original_interaction(http_client, i_token, content=f"❌ Bir hata oluştu: {e}")
+
+async def handle_timeout_command(d, opt_dict, resolved_users, mod_id, mod_name, http_client: httpx.AsyncClient):
+    i_id = d.get('id')
+    i_token = d.get('token')
+    target_id = str(opt_dict.get('kullanici', '')).strip()
+    minutes = int(opt_dict.get('dakika', 0))
+    reason = opt_dict.get('sebep', 'Belirtilmedi')
+
+    if not target_id:
+        await respond_interaction(http_client, i_id, i_token, content="❌ Lütfen susturulacak kullanıcıyı seçin.", ephemeral=True)
+        return
+    if target_id == mod_id:
+        await respond_interaction(http_client, i_id, i_token, content="❌ Kendinizi susturamazsınız.", ephemeral=True)
+        return
+    if target_id == APPLICATION_ID:
+        await respond_interaction(http_client, i_id, i_token, content="❌ Botu susturamazsınız.", ephemeral=True)
+        return
+    if minutes < 1 or minutes > 40320:
+        await respond_interaction(http_client, i_id, i_token, content="❌ Geçersiz susturma süresi.", ephemeral=True)
+        return
+
+    await defer_interaction(http_client, i_id, i_token)
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)
+    headers = {
+        'Authorization': f'Bot {BOT_TOKEN}',
+        'Content-Type': 'application/json',
+        'X-Audit-Log-Reason': f"{mod_name}: {reason}"
+    }
+    resp = await http_client.patch(
+        f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{target_id}",
+        headers=headers,
+        json={'communication_disabled_until': until.isoformat()},
+        timeout=12.0
+    )
+
+    if resp.status_code in (200, 204):
+        target_user = resolved_users.get(target_id, {})
+        if not target_user:
+            target_user = await fetch_user_info(target_id, http_client)
+        target_name = target_user.get('global_name') or target_user.get('username') or f"Kullanıcı ({target_id})"
+        embed = {
+            'title': '🔇 Üye Susturuldu',
+            'color': 0xF1C40F,
+            'fields': [
+                {'name': '👤 Kullanıcı', 'value': f"<@{target_id}> (`{target_name}`)", 'inline': True},
+                {'name': '🕒 Süre', 'value': f"{minutes} dakika", 'inline': True},
+                {'name': '🛡️ Yetkili', 'value': f"<@{mod_id}> (`{mod_name}`)", 'inline': False},
+                {'name': '📝 Sebep', 'value': reason, 'inline': False}
+            ],
+            'footer': {'text': 'Egeva Moderasyon Sistemi'},
+            'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat()
+        }
+        await edit_original_interaction(http_client, i_token, embeds=[embed])
+        await http_client.post(
+            f"https://discord.com/api/v10/channels/{LOG_CHANNEL_ID}/messages",
+            headers={'Authorization': f'Bot {BOT_TOKEN}'},
+            json={'embeds': [embed]}
+        )
+    elif resp.status_code == 403:
+        await edit_original_interaction(http_client, i_token, content="❌ Bu kullanıcıyı susturamıyorum; botun rolü kullanıcıdan düşük olabilir.")
+    else:
+        await edit_original_interaction(http_client, i_token, content=f"❌ Susturma uygulanamadı! (Hata kodu: {resp.status_code})")
+
+async def handle_modva_role_command(d, mod_id, mod_name, http_client: httpx.AsyncClient):
+    i_id = d.get('id')
+    i_token = d.get('token')
+    await defer_interaction(http_client, i_id, i_token)
+    role_id, result = await ensure_modva_role(http_client)
+    if role_id:
+        await edit_original_interaction(
+            http_client,
+            i_token,
+            content=f"✅ **ModVa** rolü hazır: <@&{role_id}>\nYetkiler: `Üye Atma` + `Üyeyi Susturma`.\nYönetici, rol yönetimi veya ban yetkisi verilmemiştir."
+        )
+    else:
+        await edit_original_interaction(http_client, i_token, content=f"❌ ModVa rolü hazırlanamadı: {result}")
 
 async def handle_interaction(d, http_client: httpx.AsyncClient):
     """Gelen Slash komutları (Interaction) olaylarını işler."""
@@ -1154,12 +1351,37 @@ async def handle_interaction(d, http_client: httpx.AsyncClient):
     mod_name = user.get('global_name') or user.get('username') or 'Yönetici'
     perms = int(member.get('permissions', 0))
 
-    # Yönetici yetkisi kontrolü (0x8 = ADMINISTRATOR veya Sunucu Sahibi Ege)
+    # Least-privilege komut yetkileri
     is_admin = (perms & 0x8) != 0 or mod_id == '982357125672095774'
-    if not is_admin:
+    can_kick = is_admin or (perms & 0x2) != 0
+    can_ban = is_admin or (perms & 0x4) != 0
+    can_timeout = is_admin or (perms & (1 << 38)) != 0
+
+    if cmd_name in ('kick',) and not can_kick:
         await respond_interaction(
             http_client, i_id, i_token,
-            content="⛔ **Yetkiniz Yetersiz!**\nBu komutu sadece **Yönetici** yetkisine sahip kullanıcılar kullanabilir.",
+            content="⛔ **Yetkiniz Yetersiz!**\nBu komut için `Üye Atma` yetkisi gerekir.",
+            ephemeral=True
+        )
+        return
+    if cmd_name in ('ban',) and not can_ban:
+        await respond_interaction(
+            http_client, i_id, i_token,
+            content="⛔ **Yetkiniz Yetersiz!**\nBu komut için `Üyeleri Yasaklama` yetkisi gerekir.",
+            ephemeral=True
+        )
+        return
+    if cmd_name in ('timeout',) and not can_timeout:
+        await respond_interaction(
+            http_client, i_id, i_token,
+            content="⛔ **Yetkiniz Yetersiz!**\nBu komut için `Üyeleri Susturma` yetkisi gerekir.",
+            ephemeral=True
+        )
+        return
+    if cmd_name == 'modva-role-kur' and not is_admin:
+        await respond_interaction(
+            http_client, i_id, i_token,
+            content="⛔ **Yetkiniz Yetersiz!**\nRol kurma işlemi yalnızca sunucu sahibi veya Yönetici yetkisine sahiptir.",
             ephemeral=True
         )
         return
@@ -1172,6 +1394,10 @@ async def handle_interaction(d, http_client: httpx.AsyncClient):
         await handle_kick_command(d, opt_dict, resolved_users, mod_id, mod_name, http_client)
     elif cmd_name == 'ban':
         await handle_ban_command(d, opt_dict, resolved_users, mod_id, mod_name, http_client)
+    elif cmd_name == 'timeout':
+        await handle_timeout_command(d, opt_dict, resolved_users, mod_id, mod_name, http_client)
+    elif cmd_name == 'modva-role-kur':
+        await handle_modva_role_command(d, mod_id, mod_name, http_client)
 
 # --- Render Uyanık Tutucu Web Sunucusu ---
 
@@ -1291,6 +1517,11 @@ async def gateway_loop():
         await warm_cache(http_client)
         await refresh_invites(http_client)
         await cleanup_orphaned_voice_channels(http_client)
+        mod_role_id, mod_role_status = await ensure_modva_role(http_client)
+        if mod_role_id:
+            logging.info(f"✅ ModVa rolü hazır: {mod_role_id}")
+        else:
+            logging.error(f"❌ ModVa rolü hazırlanamadı: {mod_role_status}")
         await sync_slash_commands(http_client)
 
 
