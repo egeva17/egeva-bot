@@ -998,6 +998,26 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
     """Guild slash komutlarını güvenli izinlerle Discord API'ye kaydeder/günceller."""
     commands = [
         {
+            "name": "sirlarmabedi",
+            "description": "Sırlar Mabedi'ndeki güncel bilgileri gösterir.",
+            "dm_permission": False
+        },
+        {
+            "name": "dizilimler",
+            "description": "Dead by Daylight katil ve kurban dizilimlerini gösterir.",
+            "dm_permission": False
+        },
+        {
+            "name": "sandik",
+            "description": "Rastgele bir Dead by Daylight karakteri ve dizilimi seçer.",
+            "dm_permission": False
+        },
+        {
+            "name": "yardim",
+            "description": "Egeva Discord komutları hakkında bilgi verir.",
+            "dm_permission": False
+        },
+        {
             "name": "kick",
             "description": "Bir üyeyi sunucudan atar.",
             "default_member_permissions": "2",
@@ -1088,12 +1108,6 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
                     "required": False
                 }
             ]
-        },
-        {
-            "name": "modva-role-kur",
-            "description": "ModVa moderatör rolünü güvenli ayarlarla oluşturur veya günceller.",
-            "default_member_permissions": "8",
-            "dm_permission": False
         }
     ]
     url = f"https://discord.com/api/v10/applications/{APPLICATION_ID}/guilds/{GUILD_ID}/commands"
@@ -1101,7 +1115,7 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
     try:
         r = await http_client.put(url, headers=headers, json=commands, timeout=12.0)
         if r.status_code in (200, 201):
-            logging.info("✅ Slash komutları (/ban, /kick, /timeout, /modva-role-kur) Discord'a senkronize edildi!")
+            logging.info("✅ Egeva ve moderasyon slash komutları Discord'a senkronize edildi!")
         else:
             logging.error(f"❌ Slash komut senkronizasyon hatası: {r.status_code} - {r.text}")
     except Exception as e:
@@ -1346,7 +1360,7 @@ async def handle_interaction(d, http_client: httpx.AsyncClient):
     is_admin = (perms & 0x8) != 0 or mod_id == '982357125672095774'
     can_kick = is_admin or (perms & 0x2) != 0
     can_ban = is_admin or (perms & 0x4) != 0
-    can_timeout = is_admin or (perms & (1 << 38)) != 0
+    can_timeout = is_admin or (perms & (1 << 40)) != 0
 
     if cmd_name in ('kick',) and not can_kick:
         await respond_interaction(
