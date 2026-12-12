@@ -30,8 +30,10 @@ APPLICATION_ID = '1492202181145923694'
 GUILD_ID = '1402730772112216094'
 LOG_CHANNEL_ID = '1569474522095296685'           # 📋・log
 GELEN_GIDEN_CHANNEL_ID = '1402736641214382262'   # 🤪・gelen-giden
-TRIGGER_CHANNEL_ID = '1403757221136957490'       # ➕・Kendi Ses Kanalını Oluştur
+TRIGGER_CHANNEL_ID = '1581372202115276861'       # ➕・Ses Kanalı Oluştur
+VOICE_CONTROL_TEXT_CHANNEL_ID = '1403757222789386381' # ✨・ses-kanalı-oluştur
 CATEGORY_ID = '1403757219861762200'              # 🔊・SES KANALLARI
+PERMANENT_VOICE_CHANNELS = {'1581372203851579574', '1403352465029730365', TRIGGER_CHANNEL_ID}
 PORT = int(os.environ.get('PORT', 10000))
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -225,13 +227,29 @@ async def cleanup_orphaned_voice_channels(http_client: httpx.AsyncClient):
         if resp.status_code != 200:
             return
         for ch in resp.json():
-            if ch.get('type') == 2 and ch.get('parent_id') == CATEGORY_ID and ch.get('id') != TRIGGER_CHANNEL_ID:
+            if ch.get('type') == 2 and ch.get('parent_id') == CATEGORY_ID:
                 cid = ch['id']
+                cname = ch.get('name', '')
+                if cid in PERMANENT_VOICE_CHANNELS or 'ses kanalı oluştur' in cname.lower():
+                    continue
+                if cid not in active_temp_channels and not cname.endswith("Odası"):
+                    continue
                 occupied = sum(1 for uid, vcid in voice_states.items() if vcid == cid)
                 if occupied == 0:
                     await http_client.delete(f"https://discord.com/api/v10/channels/{cid}", headers=headers)
+                    active_temp_channels.discard(cid)
     except Exception as e:
         logging.error(f"Voice cleanup error: {e}")
+
+async def _delete_msg_later(channel_id, msg_id, delay_sec, http_client: httpx.AsyncClient):
+    await asyncio.sleep(delay_sec)
+    try:
+        await http_client.delete(
+            f"https://discord.com/api/v10/channels/{channel_id}/messages/{msg_id}",
+            headers={'Authorization': f'Bot {BOT_TOKEN}'}
+        )
+    except Exception:
+        pass
 
 async def create_temp_voice(user_id, member_data, http_client: httpx.AsyncClient):
     user = member_data.get('user', {})
@@ -241,7 +259,7 @@ async def create_temp_voice(user_id, member_data, http_client: httpx.AsyncClient
         "name": channel_name,
         "type": 2,
         "parent_id": CATEGORY_ID,
-        "user_limit": 4,
+        "user_limit": 0,
         "permission_overwrites": [
             {"id": GUILD_ID, "type": 0, "allow": "1048576", "deny": "0"},
             {"id": user_id, "type": 1, "allow": "30408720", "deny": "0"}
@@ -257,11 +275,45 @@ async def create_temp_voice(user_id, member_data, http_client: httpx.AsyncClient
             headers=headers,
             json={"channel_id": new_cid}
         )
+        try:
+            panel_msg = {
+                "content": f"<@{user_id}>",
+                "allowed_mentions": {"users": [str(user_id)]},
+                "embeds": [{
+                    "title": "👑 Ses Odan Hazır!",
+                    "description": (
+                        f"🔊 **Kanalın:** <#{new_cid}> (**Limitsiz**)\n"
+                        f"🔒 Aşağıdaki butona basarak **sadece senin görebileceğin** yönetim panelini açabilir; kişi limiti, kilit, isim değiştirme ve kapatma işlemlerini yapabilirsin."
+                    ),
+                    "color": 0x2ECC71,
+                    "footer": {"text": "Egeva TempVoice • Bu bildirim 90 saniye içinde otomatik temizlenir"}
+                }],
+                "components": [{
+                    "type": 1,
+                    "components": [{
+                        "type": 2,
+                        "style": 3,
+                        "label": "👑 Odamı Yönet (Özel)",
+                        "custom_id": f"tv_panel_{new_cid}_{user_id}"
+                    }]
+                }]
+            }
+            m_resp = await http_client.post(
+                f"https://discord.com/api/v10/channels/{VOICE_CONTROL_TEXT_CHANNEL_ID}/messages",
+                headers=headers,
+                json=panel_msg
+            )
+            if m_resp.status_code in (200, 201):
+                mid = m_resp.json().get('id')
+                if mid:
+                    asyncio.create_task(_delete_msg_later(VOICE_CONTROL_TEXT_CHANNEL_ID, mid, 90, http_client))
+        except Exception as e:
+            logging.error(f"TempVoice panel prompt error: {e}")
         return new_cid
     return None
 
 async def check_and_delete_empty_channel(channel_id, http_client: httpx.AsyncClient):
-    if channel_id == TRIGGER_CHANNEL_ID:
+    if channel_id in PERMANENT_VOICE_CHANNELS or channel_id not in active_temp_channels:
         return
     await asyncio.sleep(2)
     count = sum(1 for uid, cid in voice_states.items() if cid == channel_id)
@@ -1615,7 +1667,14 @@ async def gateway_loop():
                                     for vs in d.get('voice_states', []):
                                         voice_states[vs['user_id']] = vs['channel_id']
                                     for ch in d.get('channels', []):
-                                        if ch.get('type') == 2 and ch.get('parent_id') == CATEGORY_ID and ch['id'] != TRIGGER_CHANNEL_ID:
+                                        cname = ch.get('name', '')
+                                        if (
+                                            ch.get('type') == 2
+                                            and ch.get('parent_id') == CATEGORY_ID
+                                            and ch['id'] not in PERMANENT_VOICE_CHANNELS
+                                            and 'ses kanalı oluştur' not in cname.lower()
+                                            and cname.endswith("Odası")
+                                        ):
                                             active_temp_channels.add(ch['id'])
                                 elif t == 'GUILD_MEMBER_ADD':
                                     asyncio.create_task(handle_member_join(d, http_client))
@@ -1632,7 +1691,7 @@ async def gateway_loop():
                                         asyncio.create_task(create_temp_voice(uid, d.get('member', {}), http_client))
                                     if old_cid and old_cid != new_cid:
                                         rem = sum(1 for u, c in voice_states.items() if c == old_cid)
-                                        if rem == 0 and (old_cid in active_temp_channels or old_cid != TRIGGER_CHANNEL_ID):
+                                        if rem == 0 and old_cid in active_temp_channels:
                                             asyncio.create_task(check_and_delete_empty_channel(old_cid, http_client))
                                 elif t == 'MESSAGE_CREATE':
                                     cache_message(d)
