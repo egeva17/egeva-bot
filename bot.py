@@ -220,6 +220,25 @@ async def warm_cache(http_client: httpx.AsyncClient):
     except Exception as e:
         logging.error(f"Cache warming error: {e}")
 
+# --- TempVoice Takibi ---
+trigger_channel_ids = {TRIGGER_CHANNEL_ID}
+
+def is_trigger_channel_obj(ch_obj):
+    if not ch_obj or ch_obj.get('type') != 2:
+        return False
+    cid = str(ch_obj.get('id', ''))
+    cname = (ch_obj.get('name') or '').lower()
+    return cid == TRIGGER_CHANNEL_ID or (
+        str(ch_obj.get('parent_id', '')) == CATEGORY_ID and 'ses kanalı oluştur' in cname
+    )
+
+def is_permanent_voice_channel(cid, cname=''):
+    return (
+        str(cid) in PERMANENT_VOICE_CHANNELS
+        or str(cid) in trigger_channel_ids
+        or 'ses kanalı oluştur' in (cname or '').lower()
+    )
+
 async def cleanup_orphaned_voice_channels(http_client: httpx.AsyncClient):
     headers = {'Authorization': f'Bot {BOT_TOKEN}'}
     try:
@@ -227,10 +246,13 @@ async def cleanup_orphaned_voice_channels(http_client: httpx.AsyncClient):
         if resp.status_code != 200:
             return
         for ch in resp.json():
+            if is_trigger_channel_obj(ch):
+                trigger_channel_ids.add(ch['id'])
+                continue
             if ch.get('type') == 2 and ch.get('parent_id') == CATEGORY_ID:
                 cid = ch['id']
                 cname = ch.get('name', '')
-                if cid in PERMANENT_VOICE_CHANNELS or 'ses kanalı oluştur' in cname.lower():
+                if is_permanent_voice_channel(cid, cname):
                     continue
                 if cid not in active_temp_channels and not cname.endswith("Odası"):
                     continue
@@ -313,7 +335,7 @@ async def create_temp_voice(user_id, member_data, http_client: httpx.AsyncClient
     return None
 
 async def check_and_delete_empty_channel(channel_id, http_client: httpx.AsyncClient):
-    if channel_id in PERMANENT_VOICE_CHANNELS or channel_id not in active_temp_channels:
+    if is_permanent_voice_channel(channel_id) or channel_id not in active_temp_channels:
         return
     await asyncio.sleep(2)
     count = sum(1 for uid, cid in voice_states.items() if cid == channel_id)
@@ -1668,14 +1690,21 @@ async def gateway_loop():
                                         voice_states[vs['user_id']] = vs['channel_id']
                                     for ch in d.get('channels', []):
                                         cname = ch.get('name', '')
-                                        if (
+                                        if is_trigger_channel_obj(ch):
+                                            trigger_channel_ids.add(ch['id'])
+                                            active_temp_channels.discard(ch['id'])
+                                        elif (
                                             ch.get('type') == 2
                                             and ch.get('parent_id') == CATEGORY_ID
-                                            and ch['id'] not in PERMANENT_VOICE_CHANNELS
-                                            and 'ses kanalı oluştur' not in cname.lower()
+                                            and not is_permanent_voice_channel(ch['id'], cname)
                                             and cname.endswith("Odası")
                                         ):
                                             active_temp_channels.add(ch['id'])
+                                elif t in ('CHANNEL_CREATE', 'CHANNEL_UPDATE'):
+                                    if is_trigger_channel_obj(d):
+                                        trigger_channel_ids.add(d['id'])
+                                        active_temp_channels.discard(d['id'])
+                                    asyncio.create_task(check_anti_nuke(t, d, http_client))
                                 elif t == 'GUILD_MEMBER_ADD':
                                     asyncio.create_task(handle_member_join(d, http_client))
                                 elif t == 'GUILD_MEMBER_REMOVE':
@@ -1687,7 +1716,7 @@ async def gateway_loop():
                                     uid, new_cid = d.get('user_id'), d.get('channel_id')
                                     old_cid = voice_states.get(uid)
                                     voice_states[uid] = new_cid
-                                    if new_cid == TRIGGER_CHANNEL_ID:
+                                    if new_cid in trigger_channel_ids:
                                         asyncio.create_task(create_temp_voice(uid, d.get('member', {}), http_client))
                                     if old_cid and old_cid != new_cid:
                                         rem = sum(1 for u, c in voice_states.items() if c == old_cid)
@@ -1698,7 +1727,7 @@ async def gateway_loop():
                                     asyncio.create_task(handle_message_security(d, http_client))
                                     if d.get('attachments'):
                                         asyncio.create_task(precache_attachments(d['id'], d['attachments'], http_client))
-                                elif t in ('CHANNEL_CREATE', 'CHANNEL_DELETE', 'GUILD_ROLE_CREATE', 'GUILD_ROLE_DELETE', 'GUILD_BAN_ADD', 'WEBHOOKS_UPDATE'):
+                                elif t in ('CHANNEL_DELETE', 'GUILD_ROLE_CREATE', 'GUILD_ROLE_DELETE', 'GUILD_BAN_ADD', 'WEBHOOKS_UPDATE'):
                                     asyncio.create_task(check_anti_nuke(t, d, http_client))
                                 elif t == 'MESSAGE_UPDATE':
                                     asyncio.create_task(handle_message_update(d, http_client))
