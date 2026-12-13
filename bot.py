@@ -13,12 +13,14 @@ import asyncio
 import base64
 from collections import OrderedDict, deque, defaultdict
 import datetime
+import html as html_lib
 import json
 import logging
 import os
 import re
 import sys
 import time
+import urllib.parse
 import httpx
 import websockets
 from aiohttp import web
@@ -1058,8 +1060,10 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "- Birisi sadece 'egeva' yazarsa veya Egeva'nın kim olduğunu sorarsa sadece link atıp geçme; Egeva'yı samimi, gururlu ve övgü dolu ama doğal bir dille (içerik üreticiliği, topluluğa katkıları ve geliştirdiği projeleriyle) anlat.\n\n"
     "TEMEL GÖREVİN VE ÜSLUBUN:\n"
     "- Tamamen yardım odaklı, saygılı, samimi, net ve doğal Türkçe konuş. Küfür, argo, alay, trol veya yapmacık kalıplar kesinlikle yasaktır.\n"
-    "- Her konuda yardımcı olabilirsin: Dead by Daylight (hatalar, EAC, FPS, ReShade, perk/katil/kurban mekanikleri, buildler), "
-    "Windows ve PC donanım/yazılım sorunları, ağ/ping/DNS problemleri, oyun hataları, kodlama, günlük teknik veya bilgi soruları.\n"
+    "- HER KONUDA doğrudan yardımcı ol: tüm oyunlar (Dead by Daylight, Valorant, CS2, GTA, LoL vb.), Windows ve PC donanım/yazılım sorunları, ağ/ping/DNS problemleri, kodlama, güncel 2026 haberleri/yamaları, günlük veya genel kültür soruları.\n"
+    "- ASLA 'bu konu teknik veya Dead by Daylight odaklı değil' deyip soruyu geri çevirme veya konuyu zorla DBD'ye bağlama!\n"
+    "- Kullanıcının sorduğu güncel bir terim, ajan, skin, yama, karakter veya olay hakkında bilgin yoksa ASLA başka bir kelimeye benzetip uydurma (örneğin 'Valorant Hush' için 'Rush' deme). "
+    "Sana verilen güncel internet arama sonuçlarını kullan; arama sonucu yoksa veya emin değilsen bilmediğini açıkça söyle.\n"
     "- Egeva ekosistemi hakkında bilgi gerektiğinde doğru adresleri paylaş: "
     "Akıllı Build Önerici (https://egeva.tr/akilli-build.html), Egeva DBD Toolkit & Egeva Disk Explorer indirmeleri (https://egeva.tr/downloads), "
     "DBD Rehberi (https://egeva.tr/deadbydaylight.html) ve Yama Notları (https://egeva.tr/haberler.html). "
@@ -1316,6 +1320,62 @@ async def _build_egeva_dbd_context(contents: list, http_client: httpx.AsyncClien
 
     sections.append("\n[RESMİ PERK SÖZLÜĞÜ (TR / EN)]\n" + egeva_dbd_cache['perk_glossary'])
     return '\n'.join(sections)
+
+
+_CASUAL_NO_SEARCH = {
+    'selam', 'slm', 'merhaba', 'mrb', 'naber', 'nbr', 'nasilsin', 'nasılsın',
+    'gunaydin', 'günaydın', 'iyi geceler', 'tesekkurler', 'teşekkürler',
+    'sagol', 'sağol', 'eyvallah', 'eyw', 'tamam', 'ok', 'evet', 'hayir', 'hayır',
+    'egeva', 'alo', 'sa', 'as',
+}
+
+
+async def _search_web_live(query: str) -> str:
+    clean_q = re.sub(r'<@!?\d+>|https?://\S+', '', query or '').strip()
+    if len(clean_q) < 3:
+        return ''
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+    }
+    encoded = urllib.parse.quote_plus(clean_q)
+    try:
+        async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as s_client:
+            r = await s_client.get(f"https://html.duckduckgo.com/html/?q={encoded}", headers=headers)
+            if r.status_code == 200 and r.text:
+                titles = re.findall(r'class="result__a"[^>]*>(.*?)</a>', r.text, re.DOTALL)
+                snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', r.text, re.DOTALL)
+                results = []
+                for idx, snip in enumerate(snippets[:5]):
+                    t_clean = html_lib.unescape(re.sub(r'<[^>]+>', '', titles[idx])) if idx < len(titles) else ''
+                    s_clean = html_lib.unescape(re.sub(r'<[^>]+>', '', snip))
+                    t_clean = re.sub(r'\s+', ' ', t_clean).strip()
+                    s_clean = re.sub(r'\s+', ' ', s_clean).strip()
+                    if s_clean:
+                        results.append(f"- {t_clean}: {s_clean}" if t_clean else f"- {s_clean}")
+                if results:
+                    return '\n'.join(results)
+    except Exception as e:
+        logging.debug(f"[Live Search] Error ({clean_q[:40]}): {e}")
+    return ''
+
+
+async def _build_live_web_context(current_msg: dict, dbd_context: str) -> str:
+    today_tr = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).strftime('%Y-%m-%d')
+    ctx_parts = [f"Bugünün Tarihi: {today_tr} (2026 yılındayız)."]
+
+    raw_text = re.sub(rf'<@!?{APPLICATION_ID}>|https?://\S+', '', current_msg.get('content') or '').strip()
+    norm_q = re.sub(r'[^\w\sçğıöşüÇĞİÖŞÜ]', '', raw_text).strip().lower()
+
+    if raw_text and norm_q not in _CASUAL_NO_SEARCH and not dbd_context:
+        search_q = raw_text
+        if '2026' not in raw_text and any(k in norm_q for k in ('yeni', 'güncel', 'yama', 'meta', 'çıktı', 'fiyat', 'en iyi', 'güzel mi', 'hush', 'ajan', 'skin')):
+            search_q = f"{raw_text} 2026"
+        snippets = await _search_web_live(search_q)
+        if snippets:
+            ctx_parts.append("[GÜNCEL İNTERNET ARAMA SONUÇLARI (2026)]\n" + snippets)
+
+    return '\n'.join(ctx_parts)
 
 
 def _is_youtube_or_staff_member(uid: str, member_roles: set) -> bool:
@@ -1965,7 +2025,9 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
             http_client
         )
         dbd_context = await _build_egeva_dbd_context(contents, http_client)
-        answer = await _call_gemini_support(contents, extra_system_context=dbd_context)
+        web_context = await _build_live_web_context(msg, dbd_context)
+        combined_extra = '\n\n'.join(c for c in (web_context, dbd_context) if c)
+        answer = await _call_gemini_support(contents, extra_system_context=combined_extra)
     finally:
         stop_typing.set()
         typing_task.cancel()
