@@ -1068,7 +1068,9 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "(örneğin: 'Bu hatayı Steam mi Epic Games üzerinden mi alıyorsun?', 'Windows sürümün ve ekran kartın nedir?', "
     "'Arka planda ReShade, MSI Afterburner veya antivirüs açık mı?').\n"
     "5. Kullanıcı bu alt başlıkta (thread) sorularına yanıt verdikçe önceki mesajları dikkate alarak adım adım kesin çözüme ilerle.\n"
-    "6. Emin olmadığın bir bilgiyi kesinmiş gibi uydurma; doğrulama gerekiyorsa bunu açıkça söyle.\n"
+    "6. Emin olmadığın bir bilgiyi kesinmiş gibi uydurma; doğrulama gerekiyorsa bunu açıkça söyle. "
+    "Bir görsel veya GIF bağlantısı paylaşılmış ama sana görsel verisi ulaşmamışsa ASLA içinde ne olduğunu tahmin edip uydurma; "
+    "'Paylaştığın görseli/GIF'i şu an göremedim, ekran görüntüsü olarak tekrar atabilir misin?' de.\n"
     "7. Cevapların Discord'da rahat okunacak şekilde düzenli, gereksiz uzatmadan uzak ve doğrudan çözüme odaklı olsun.\n"
     "8. Sorun çözüldüğünde kullanıcıya başlığı kapatıp temizlemek için 'çözüldü' yazabileceğini kısaca hatırlatabilirsin.\n\n"
     "DEAD BY DAYLIGHT RESMİ İSİM VE DİZİLİM KURALI (ÇOK ÖNEMLİ):\n"
@@ -1354,38 +1356,141 @@ def _make_thread_title(display_name: str, text: str, has_images: bool) -> str:
     return title[:95]
 
 
-async def _extract_attachments_for_ai(attachments: list, max_images: int = 3):
+def _discord_gif_to_png_url(url: str, proxy_url: str = '') -> str:
+    """Discord media.discordapp.net proxy_url üzerinden GIF'i ilk kare PNG'ye çevirir."""
+    target = proxy_url or url
+    if not target:
+        return ''
+    if 'cdn.discordapp.com/' in target:
+        target = target.replace('cdn.discordapp.com/', 'media.discordapp.net/', 1)
+    if 'media.discordapp.net/' in target:
+        if 'format=' in target:
+            target = re.sub(r'([?&])format=[^&]+', r'\1format=png', target)
+        else:
+            sep = '&' if '?' in target else '?'
+            target = f"{target}{sep}format=png"
+    return target
+
+
+def _collect_msg_media_candidates(msg_obj: dict) -> list:
+    """Bir Discord mesajındaki attachments, embeds (gifv/image/thumbnail) ve doğrudan görsel URL'lerini toplar."""
+    candidates = []
+    seen_urls = set()
+
+    for att in (msg_obj.get('attachments') or []):
+        u = att.get('url') or att.get('proxy_url')
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            candidates.append({
+                'kind': 'attachment',
+                'url': att.get('url', ''),
+                'proxy_url': att.get('proxy_url', ''),
+                'filename': str(att.get('filename') or 'dosya'),
+                'content_type': str(att.get('content_type') or '').lower(),
+                'size': int(att.get('size') or 0),
+            })
+
+    for emb in (msg_obj.get('embeds') or []):
+        vid = emb.get('video') or {}
+        v_url = vid.get('proxy_url') or vid.get('url')
+        if v_url and v_url not in seen_urls and ('.mp4' in v_url.lower() or emb.get('type') == 'gifv'):
+            seen_urls.add(v_url)
+            candidates.append({
+                'kind': 'video',
+                'url': vid.get('url', v_url),
+                'proxy_url': vid.get('proxy_url', v_url),
+                'filename': 'animation.mp4',
+                'content_type': 'video/mp4',
+                'size': 0,
+            })
+            continue
+        for sub_key in ('image', 'thumbnail'):
+            sub = emb.get(sub_key) or {}
+            s_url = sub.get('url') or sub.get('proxy_url')
+            if s_url and s_url not in seen_urls:
+                seen_urls.add(s_url)
+                candidates.append({
+                    'kind': 'embed_image',
+                    'url': sub.get('url', ''),
+                    'proxy_url': sub.get('proxy_url', ''),
+                    'filename': s_url.split('?')[0].split('/')[-1] or 'embed.png',
+                    'content_type': str(sub.get('content_type') or '').lower(),
+                    'size': 0,
+                })
+
+    content = msg_obj.get('content') or ''
+    for m in re.finditer(r'https?://\S+\.(?:png|jpg|jpeg|webp|gif)(?:\?\S*)?', content, re.IGNORECASE):
+        raw_u = m.group(0).rstrip(')>],.')
+        if raw_u not in seen_urls:
+            seen_urls.add(raw_u)
+            candidates.append({
+                'kind': 'url',
+                'url': raw_u,
+                'proxy_url': '',
+                'filename': raw_u.split('?')[0].split('/')[-1] or 'image.png',
+                'content_type': 'image/gif' if '.gif' in raw_u.lower() else '',
+                'size': 0,
+            })
+
+    return candidates
+
+
+async def _extract_media_from_message_list(msg_objs: list, max_images: int = 3):
     images = []
     text_snippets = []
-    if not attachments:
+    candidates = []
+    for mo in msg_objs:
+        if isinstance(mo, dict):
+            candidates.extend(_collect_msg_media_candidates(mo))
+
+    if not candidates:
         return images, text_snippets
 
-    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as dl_client:
-        for att in attachments:
-            url = att.get('url') or att.get('proxy_url')
+    async with httpx.AsyncClient(timeout=14.0, follow_redirects=True) as dl_client:
+        for cand in candidates:
+            url = cand.get('url') or cand.get('proxy_url')
+            proxy_url = cand.get('proxy_url') or ''
             if not url:
                 continue
-            fname = str(att.get('filename') or 'dosya')
-            fname_l = fname.lower()
-            ctype = str(att.get('content_type') or '').lower()
-            size = int(att.get('size') or 0)
+            fname = cand.get('filename') or 'dosya'
+            fname_l = fname.lower().split('?')[0]
+            ctype = cand.get('content_type') or ''
+            size = int(cand.get('size') or 0)
 
+            is_video = (cand.get('kind') == 'video') or ctype.startswith('video/mp4') or fname_l.endswith('.mp4')
+            is_gif = (ctype == 'image/gif') or fname_l.endswith('.gif') or '.gif' in url.lower().split('?')[0]
             is_img = ctype.startswith('image/') or fname_l.endswith(IMAGE_EXTENSIONS)
-            is_txt = ctype.startswith('text/') or fname_l.endswith(TEXT_LOG_EXTENSIONS)
+            is_txt = (not is_img and not is_video) and (ctype.startswith('text/') or fname_l.endswith(TEXT_LOG_EXTENSIONS))
 
-            if is_img and len(images) < max_images:
-                if size and size > AI_MAX_IMAGE_BYTES:
-                    continue
+            if is_video and len(images) < max_images:
                 try:
-                    r = await dl_client.get(url)
-                    if r.status_code == 200 and len(r.content) <= AI_MAX_IMAGE_BYTES:
-                        mime = ctype.split(';')[0].strip() if ctype.startswith('image/') else 'image/png'
-                        if mime == 'image/gif':
-                            mime = 'image/png'
+                    r = await dl_client.get(proxy_url or url)
+                    resp_ct = (r.headers.get('content-type') or '').split(';')[0].strip().lower()
+                    if r.status_code == 200 and len(r.content) <= AI_MAX_IMAGE_BYTES and resp_ct.startswith('video/'):
                         images.append({
-                            'mimeType': mime,
+                            'mimeType': 'video/mp4',
                             'data': base64.b64encode(r.content).decode('ascii')
                         })
+                except Exception as e:
+                    logging.debug(f"[AI Support] Video/GIF download error ({fname}): {e}")
+            elif is_img and len(images) < max_images:
+                if size and size > AI_MAX_IMAGE_BYTES:
+                    continue
+                fetch_url = _discord_gif_to_png_url(url, proxy_url) if is_gif else (proxy_url or url)
+                try:
+                    r = await dl_client.get(fetch_url)
+                    if r.status_code == 200 and len(r.content) <= AI_MAX_IMAGE_BYTES:
+                        resp_ct = (r.headers.get('content-type') or '').split(';')[0].strip().lower()
+                        if resp_ct in ('image/png', 'image/jpeg', 'image/webp'):
+                            images.append({
+                                'mimeType': resp_ct,
+                                'data': base64.b64encode(r.content).decode('ascii')
+                            })
+                        elif not is_gif and ctype in ('image/png', 'image/jpeg', 'image/webp'):
+                            images.append({
+                                'mimeType': ctype,
+                                'data': base64.b64encode(r.content).decode('ascii')
+                            })
                 except Exception as e:
                     logging.debug(f"[AI Support] Image download error ({fname}): {e}")
             elif is_txt and len(text_snippets) < 2:
@@ -1565,19 +1670,19 @@ async def _build_gemini_contents(
 
     history_msgs.append(current_msg)
 
-    # Son mesajın ve gerekirse ilk mesajın görsellerini hazırla (maks 3 görsel)
-    latest_atts = list(current_msg.get('attachments', []))
+    # Son mesajın ve gerekirse ilk mesajın görsellerini/GIF'lerini hazırla (maks 3 medya)
     ref_msg = current_msg.get('referenced_message')
-    if isinstance(ref_msg, dict) and ref_msg.get('attachments'):
-        latest_atts.extend(ref_msg.get('attachments', []))
+    latest_sources = [current_msg]
+    if isinstance(ref_msg, dict):
+        latest_sources.append(ref_msg)
 
-    latest_images, latest_texts = await _extract_attachments_for_ai(latest_atts, max_images=3)
+    latest_images, latest_texts = await _extract_media_from_message_list(latest_sources, max_images=3)
 
     starter_images = []
     starter_texts = []
     if not is_new_thread and starter_msg and starter_msg.get('id') != current_msg.get('id') and len(latest_images) < 3:
-        starter_images, starter_texts = await _extract_attachments_for_ai(
-            starter_msg.get('attachments', []),
+        starter_images, starter_texts = await _extract_media_from_message_list(
+            [starter_msg],
             max_images=max(1, 3 - len(latest_images))
         )
 
