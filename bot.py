@@ -1071,8 +1071,9 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "6. Emin olmadığın bir bilgiyi kesinmiş gibi uydurma; doğrulama gerekiyorsa bunu açıkça söyle. "
     "Bir görsel veya GIF bağlantısı paylaşılmış ama sana görsel verisi ulaşmamışsa ASLA içinde ne olduğunu tahmin edip uydurma; "
     "'Paylaştığın görseli/GIF'i şu an göremedim, ekran görüntüsü olarak tekrar atabilir misin?' de.\n"
-    "7. Cevapların Discord'da rahat okunacak şekilde düzenli, gereksiz uzatmadan uzak ve doğrudan çözüme odaklı olsun.\n"
-    "8. Sorun çözüldüğünde kullanıcıya başlığı kapatıp temizlemek için 'çözüldü' yazabileceğini kısaca hatırlatabilirsin.\n\n"
+    "7. Cevapların Discord'da rahat okunacak şekilde kısa, net ve doğrudan çözüme odaklı olsun; gereksiz emoji, yapmacık övgü veya boş sohbet uzatması yapma.\n"
+    "8. Cevabı verdikten sonra SONUNA ASLA 'Başka bir sorun var mı?', 'Kafana takılan bir şey olursa buradayım!', 'Nasıl devam etmek istersin?', 'Yardımcı olabileceğim başka bir konu var mı?' gibi kapanış/sohbet uzatma cümleleri ekleme. Sadece gerçekten teşhis için eksik bilgi varsa net soru sor, yoksa cevabı verip bitir.\n"
+    "9. Sadece sorun tamamen çözüldüyse en sona tek kısa not olarak başlığı kapatmak için 'çözüldü' yazabileceğini belirtebilirsin.\n\n"
     "DEAD BY DAYLIGHT RESMİ İSİM VE DİZİLİM KURALI (ÇOK ÖNEMLİ):\n"
     "- Dead by Daylight perk (avantaj), katil, kurban, eklenti ve dizilim isimlerinde ASLA kafandan kelimesi kelimesine Türkçe çeviri yapma "
     "(örneğin 'Dead Hard' için asla 'Ölü Sert' deme; sitedeki resmi Türkçe adı 'Kum Torbası'dır).\n"
@@ -1855,12 +1856,8 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
                 )
         return
 
-    # Mevcut bir destek thread'inde başka bir üye sohbete karışırsa (yetkili hariç) araya girme
-    if not is_new_thread and thread_owner_id and uid != thread_owner_id and not is_staff:
-        return
-
-    # Destek başlığı içinde "çözüldü" yazılırsa başlığı 5 sn içinde sil
-    if not is_new_thread and _is_resolved_command(content_raw):
+    # Destek başlığı içinde başlık sahibi veya yetkili "çözüldü" yazarsa başlığı 5 sn içinde sil
+    if not is_new_thread and _is_resolved_command(content_raw) and (not thread_owner_id or uid == thread_owner_id or is_staff):
         await _send_chunked_message(
             target_cid,
             "✅ Sorun çözüldü olarak işaretlendi. Bu destek başlığı **5 saniye** içinde siliniyor...",
@@ -1881,6 +1878,10 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
                 logging.warning(f"[AI Support] Başlık silinemedi ({del_resp.status_code}): {del_resp.text[:140]}")
         except Exception as e:
             logging.error(f"[AI Support] Başlık silme hatası: {e}")
+        return
+
+    # Mevcut bir destek thread'inde yalnızca konuyu açan kişiye yanıt ver (yetkili dahil başkasına yanıt verme)
+    if not is_new_thread and thread_owner_id and uid != thread_owner_id:
         return
 
     now = time.time()
