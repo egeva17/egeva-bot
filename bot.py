@@ -49,6 +49,8 @@ YOUTUBE_MEMBER_ROLE_IDS = {
 }
 
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
+SERPER_API_KEY = os.environ.get('SERPER_API_KEY', '').strip()
+TAVILY_API_KEY = os.environ.get('TAVILY_API_KEY', '').strip()
 GEMINI_MODELS = [
     'gemini-3-flash-preview',
     'gemini-3.5-flash-lite',
@@ -1062,8 +1064,8 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "- Tamamen yardım odaklı, saygılı, samimi, net ve doğal Türkçe konuş. Küfür, argo, alay, trol veya yapmacık kalıplar kesinlikle yasaktır.\n"
     "- HER KONUDA doğrudan yardımcı ol: tüm oyunlar (Dead by Daylight, Valorant, CS2, GTA, LoL vb.), Windows ve PC donanım/yazılım sorunları, ağ/ping/DNS problemleri, kodlama, güncel 2026 haberleri/yamaları, günlük veya genel kültür soruları.\n"
     "- ASLA 'bu konu teknik veya Dead by Daylight odaklı değil' deyip soruyu geri çevirme veya konuyu zorla DBD'ye bağlama!\n"
-    "- Kullanıcının sorduğu güncel bir terim, ajan, skin, yama, karakter veya olay hakkında bilgin yoksa ASLA başka bir kelimeye benzetip uydurma (örneğin 'Valorant Hush' için 'Rush' deme). "
-    "Sana verilen güncel internet arama sonuçlarını kullan; arama sonucu yoksa veya emin değilsen bilmediğini açıkça söyle.\n"
+    "- Kullanıcının sorduğu güncel bir terim, ajan, skin, yama, karakter veya olay hakkında bilgin yoksa ASLA başka bir kelimeye benzetip uydurma (örneğin 'Valorant Hush' için 'Rush' deme) ve ASLA kesin bir dille 'böyle bir şey bulunmuyor' diye reddetme. "
+    "Sana verilen güncel internet arama sonuçlarını kullan; arama sonucu gelmemişse '2026 güncel verisini şu an internetten çekemedim, biraz detay verir misin?' de.\n"
     "- Egeva ekosistemi hakkında bilgi gerektiğinde doğru adresleri paylaş: "
     "Akıllı Build Önerici (https://egeva.tr/akilli-build.html), Egeva DBD Toolkit & Egeva Disk Explorer indirmeleri (https://egeva.tr/downloads), "
     "DBD Rehberi (https://egeva.tr/deadbydaylight.html) ve Yama Notları (https://egeva.tr/haberler.html). "
@@ -1334,27 +1336,124 @@ async def _search_web_live(query: str) -> str:
     clean_q = re.sub(r'<@!?\d+>|https?://\S+', '', query or '').strip()
     if len(clean_q) < 3:
         return ''
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
-    }
-    encoded = urllib.parse.quote_plus(clean_q)
+
     try:
-        async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as s_client:
-            r = await s_client.get(f"https://html.duckduckgo.com/html/?q={encoded}", headers=headers)
-            if r.status_code == 200 and r.text:
-                titles = re.findall(r'class="result__a"[^>]*>(.*?)</a>', r.text, re.DOTALL)
-                snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', r.text, re.DOTALL)
-                results = []
-                for idx, snip in enumerate(snippets[:5]):
-                    t_clean = html_lib.unescape(re.sub(r'<[^>]+>', '', titles[idx])) if idx < len(titles) else ''
-                    s_clean = html_lib.unescape(re.sub(r'<[^>]+>', '', snip))
-                    t_clean = re.sub(r'\s+', ' ', t_clean).strip()
-                    s_clean = re.sub(r'\s+', ' ', s_clean).strip()
-                    if s_clean:
-                        results.append(f"- {t_clean}: {s_clean}" if t_clean else f"- {s_clean}")
-                if results:
-                    return '\n'.join(results)
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as s_client:
+            # 1. Google Serper API (varsa - en hızlı ve 2026 güncel Google sonuçları)
+            if SERPER_API_KEY:
+                try:
+                    sr = await s_client.post(
+                        'https://google.serper.dev/search',
+                        headers={'X-API-KEY': SERPER_API_KEY, 'Content-Type': 'application/json'},
+                        json={'q': clean_q, 'gl': 'tr', 'hl': 'tr', 'num': 5}
+                    )
+                    if sr.status_code == 200:
+                        data = sr.json()
+                        lines = []
+                        ab = data.get('answerBox') or {}
+                        if ab.get('answer') or ab.get('snippet'):
+                            lines.append(f"- Özet: {ab.get('answer') or ab.get('snippet')}")
+                        for item in (data.get('organic') or [])[:5]:
+                            t = (item.get('title') or '').strip()
+                            s = (item.get('snippet') or '').strip()
+                            if s:
+                                lines.append(f"- {t}: {s}" if t else f"- {s}")
+                        if lines:
+                            logging.info(f"[Live Search] Serper OK ({len(lines)} sonuç)")
+                            return '\n'.join(lines)
+                except Exception as se:
+                    logging.warning(f"[Live Search] Serper error: {se}")
+
+            # 2. Tavily Search API (varsa)
+            if TAVILY_API_KEY:
+                try:
+                    tr = await s_client.post(
+                        'https://api.tavily.com/search',
+                        json={
+                            'api_key': TAVILY_API_KEY,
+                            'query': clean_q,
+                            'search_depth': 'basic',
+                            'max_results': 5,
+                            'include_answer': True,
+                        }
+                    )
+                    if tr.status_code == 200:
+                        data = tr.json()
+                        lines = []
+                        if data.get('answer'):
+                            lines.append(f"- Özet: {data['answer']}")
+                        for item in (data.get('results') or [])[:5]:
+                            t = (item.get('title') or '').strip()
+                            s = (item.get('content') or '').strip()
+                            if s:
+                                lines.append(f"- {t}: {s[:280]}" if t else f"- {s[:280]}")
+                        if lines:
+                            logging.info(f"[Live Search] Tavily OK ({len(lines)} sonuç)")
+                            return '\n'.join(lines)
+                except Exception as te:
+                    logging.warning(f"[Live Search] Tavily error: {te}")
+
+            # 3. Ücretsiz Fallback: DuckDuckGo Lite -> DuckDuckGo HTML -> Wikipedia API
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+            }
+            try:
+                rl = await s_client.post('https://lite.duckduckgo.com/lite/', data={'q': clean_q}, headers=headers)
+                if rl.status_code == 200 and rl.text:
+                    snips = re.findall(r"class=['\"]result-snippet['\"][^>]*>(.*?)</td>", rl.text, re.DOTALL)
+                    titles = re.findall(r"class=['\"]result-link['\"][^>]*>(.*?)</a>", rl.text, re.DOTALL)
+                    lines = []
+                    for idx, sn in enumerate(snips[:5]):
+                        t_c = html_lib.unescape(re.sub(r'<[^>]+>', '', titles[idx])) if idx < len(titles) else ''
+                        s_c = html_lib.unescape(re.sub(r'<[^>]+>', '', sn))
+                        t_c = re.sub(r'\s+', ' ', t_c).strip()
+                        s_c = re.sub(r'\s+', ' ', s_c).strip()
+                        if s_c:
+                            lines.append(f"- {t_c}: {s_c}" if t_c else f"- {s_c}")
+                    if lines:
+                        logging.info(f"[Live Search] DDG Lite OK ({len(lines)} sonuç)")
+                        return '\n'.join(lines)
+            except Exception:
+                pass
+
+            encoded = urllib.parse.quote_plus(clean_q)
+            try:
+                rh = await s_client.get(f"https://html.duckduckgo.com/html/?q={encoded}", headers=headers)
+                if rh.status_code == 200 and rh.text:
+                    titles = re.findall(r'class="result__a"[^>]*>(.*?)</a>', rh.text, re.DOTALL)
+                    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', rh.text, re.DOTALL)
+                    lines = []
+                    for idx, snip in enumerate(snippets[:5]):
+                        t_c = html_lib.unescape(re.sub(r'<[^>]+>', '', titles[idx])) if idx < len(titles) else ''
+                        s_c = html_lib.unescape(re.sub(r'<[^>]+>', '', snip))
+                        t_c = re.sub(r'\s+', ' ', t_c).strip()
+                        s_c = re.sub(r'\s+', ' ', s_c).strip()
+                        if s_c:
+                            lines.append(f"- {t_c}: {s_c}" if t_c else f"- {s_c}")
+                    if lines:
+                        logging.info(f"[Live Search] DDG HTML OK ({len(lines)} sonuç)")
+                        return '\n'.join(lines)
+            except Exception:
+                pass
+
+            try:
+                rw = await s_client.get(
+                    f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={encoded}&format=json&srlimit=3",
+                    headers={'User-Agent': 'EgevaBot/1.0 (https://egeva.tr)'}
+                )
+                if rw.status_code == 200:
+                    w_hits = (rw.json().get('query') or {}).get('search') or []
+                    lines = []
+                    for wh in w_hits[:3]:
+                        wt = (wh.get('title') or '').strip()
+                        ws = html_lib.unescape(re.sub(r'<[^>]+>', '', wh.get('snippet') or '')).strip()
+                        if ws:
+                            lines.append(f"- {wt}: {ws}")
+                    if lines:
+                        return '\n'.join(lines)
+            except Exception:
+                pass
     except Exception as e:
         logging.debug(f"[Live Search] Error ({clean_q[:40]}): {e}")
     return ''
@@ -2600,6 +2699,7 @@ async def handle_health_check(request):
             "reconnects": GATEWAY_STATE["reconnects"],
             "proxy_fallbacks": GATEWAY_STATE["proxy_fallbacks"],
             "ai_support_enabled": bool(GEMINI_API_KEY),
+            "web_search_provider": "serper" if SERPER_API_KEY else ("tavily" if TAVILY_API_KEY else "fallback"),
             "last_error": GATEWAY_STATE["last_error"],
         }, ensure_ascii=False),
         content_type="application/json"
