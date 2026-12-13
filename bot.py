@@ -10,6 +10,7 @@ Egeva Bot Cloud Edition (Render / 24-7)
 """
 
 import asyncio
+import base64
 from collections import OrderedDict, deque, defaultdict
 import datetime
 import json
@@ -33,8 +34,24 @@ GELEN_GIDEN_CHANNEL_ID = '1402736641214382262'   # 🤪・gelen-giden
 TRIGGER_CHANNEL_ID = '1581372202115276861'       # ➕・Ses Kanalı Oluştur
 VOICE_CONTROL_TEXT_CHANNEL_ID = '1403757222789386381' # ✨・ses-kanalı-oluştur
 CATEGORY_ID = '1403757219861762200'              # 🔊・SES KANALLARI
+EGEVA_BOT_CHANNEL_ID = '1403760141974634587'     # 🤖・egeva-bot (YouTube Katıl AI Destek)
 PERMANENT_VOICE_CHANNELS = {'1581372203851579574', '1403352465029730365', TRIGGER_CHANNEL_ID}
 PORT = int(os.environ.get('PORT', 10000))
+
+# YouTube Katıl Rolleri (Discord YouTube entegrasyonu tarafından verilen tüm üye katmanları)
+YOUTUBE_MEMBER_ROLE_IDS = {
+    '1569742571154968758',  # YouTube Katıl
+    '1569742571154968759',  # 🎒 ÖğrenciVa
+    '1569742571154968760',  # ⚡ UzmanVa
+    '1569742571154968761',  # 👑 PatronVa
+}
+
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
+GEMINI_MODELS = [
+    'gemini-3-flash-preview',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite-preview',
+]
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, 'cached_media')
@@ -206,6 +223,10 @@ async def warm_cache(http_client: httpx.AsyncClient):
         if resp.status_code != 200:
             return
         channels = resp.json()
+        for ch in channels:
+            cid = str(ch.get('id', ''))
+            if cid and cid != EGEVA_BOT_CHANNEL_ID:
+                non_support_channels.add(cid)
         text_channels = [c for c in channels if c.get('type') == 0 and c.get('id') != LOG_CHANNEL_ID]
         for ch in text_channels:
             cid = ch['id']
@@ -1009,6 +1030,577 @@ async def handle_message_update(data, http_client: httpx.AsyncClient):
 
 
 # =============================================================================
+# --- YouTube Katıl Özel 7/24 Akıllı Destek Asistanı (#🤖・egeva-bot) ---
+# =============================================================================
+
+support_threads = {}              # thread_id -> {'owner_id': str, 'owner_name': str, 'last_active': float}
+non_support_channels = set()      # AI destek kapsamı dışındaki kanal ID önbelleği
+ai_processed_msg_ids = deque(maxlen=1500)
+ai_processed_msg_set = set()
+ai_user_cooldowns = {}            # user_id -> last_reply_ts
+ai_daily_usage = {}               # user_id -> (YYYY-MM-DD, count)
+non_member_notice_cooldown = {}   # user_id -> last_notice_ts
+
+AI_USER_COOLDOWN_SEC = 4.0
+AI_DAILY_LIMIT = 40
+AI_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+AI_MAX_TEXT_BYTES = 40 * 1024
+IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
+TEXT_LOG_EXTENSIONS = ('.txt', '.log', '.ini', '.cfg', '.json', '.md', '.csv')
+
+AI_SUPPORT_SYSTEM_PROMPT = (
+    "Sen Egeva Discord topluluğunun resmi 7/24 Akıllı Destek ve Çözüm Asistanısın.\n"
+    "Yalnızca YouTube Katıl üyelerine yardımcı olursun.\n\n"
+    "TEMEL GÖREVİN VE ÜSLUBUN:\n"
+    "- Tamamen yardım odaklı, saygılı, samimi, net ve doğal Türkçe konuş. Küfür, argo, alay, trol veya yapmacık kalıplar kesinlikle yasaktır.\n"
+    "- Her konuda yardımcı olabilirsin: Dead by Daylight (hatalar, EAC, FPS, ReShade, perk/katil/kurban mekanikleri, buildler), "
+    "Windows ve PC donanım/yazılım sorunları, ağ/ping/DNS problemleri, oyun hataları, kodlama, günlük teknik veya bilgi soruları.\n"
+    "- Egeva ekosistemi hakkında bilgi gerektiğinde doğru adresleri paylaş: "
+    "Akıllı Build Önerici (https://egeva.tr/akilli-build.html), Egeva DBD Toolkit & Egeva Disk Explorer indirmeleri (https://egeva.tr/downloads), "
+    "DBD Rehberi (https://egeva.tr/deadbydaylight.html) ve Yama Notları (https://egeva.tr/haberler.html). "
+    "Arka planda kullanılan üçüncü parti veri sitelerinin isimlerini kesinlikle anma.\n\n"
+    "TEŞHİS VE SORU SORARAK ÇÖZÜM BULMA YÖNTEMİ:\n"
+    "1. Önce kullanıcının mesajını, varsa ekran görüntüsünü (SS) ve ekli log/ini dosyasını dikkatle incele.\n"
+    "2. Ekran görüntüsünde hata kodu, pencere başlığı, uyarı metni, ayar menüsü veya performans göstergesi varsa gördüklerini somutça belirt.\n"
+    "3. Sorun netse: Sebebini 1-2 cümlede özetle ve en olası çözümü adım adım, uygulanabilir maddeler halinde ver.\n"
+    "4. Bilgi eksikse ve kesin teşhis için detay gerekiyorsa: Kafandan rastgele uzun liste sallama! "
+    "En muhtemel ilk kontrolü paylaş ve kullanıcıya en fazla 2-3 kısa, net teşhis sorusu sor "
+    "(örneğin: 'Bu hatayı Steam mi Epic Games üzerinden mi alıyorsun?', 'Windows sürümün ve ekran kartın nedir?', "
+    "'Arka planda ReShade, MSI Afterburner veya antivirüs açık mı?').\n"
+    "5. Kullanıcı bu alt başlıkta (thread) sorularına yanıt verdikçe önceki mesajları dikkate alarak adım adım kesin çözüme ilerle.\n"
+    "6. Emin olmadığın bir bilgiyi kesinmiş gibi uydurma; doğrulama gerekiyorsa bunu açıkça söyle.\n"
+    "7. Cevapların Discord'da rahat okunacak şekilde düzenli, gereksiz uzatmadan uzak ve doğrudan çözüme odaklı olsun."
+)
+
+
+def _is_youtube_or_staff_member(uid: str, member_roles: set) -> bool:
+    if str(uid) == OWNER_USER_ID:
+        return True
+    if member_roles & STAFF_EXEMPT_ROLES:
+        return True
+    return bool(member_roles & YOUTUBE_MEMBER_ROLE_IDS)
+
+
+def _is_staff_or_owner(uid: str, member_roles: set) -> bool:
+    return str(uid) == OWNER_USER_ID or bool(member_roles & STAFF_EXEMPT_ROLES)
+
+
+async def _fetch_member_roles(uid: str, http_client: httpx.AsyncClient) -> set:
+    try:
+        headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+        r = await http_client.get(
+            f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+            headers=headers,
+            timeout=10.0
+        )
+        if r.status_code == 200:
+            return set(str(role_id) for role_id in r.json().get('roles', []))
+    except Exception as e:
+        logging.debug(f"[AI Support] Member role fetch error ({uid}): {e}")
+    return set()
+
+
+def _make_thread_title(display_name: str, text: str, has_images: bool) -> str:
+    clean_name = re.sub(r'[^\w\sçğıöşüÇĞİÖŞÜ-]', '', display_name or 'Üye').strip() or 'Üye'
+    clean_name = clean_name[:18]
+    clean_txt = re.sub(r'<@!?\d+>|https?://\S+', '', text or '').strip()
+    clean_txt = re.sub(r'\s+', ' ', clean_txt)
+    if clean_txt:
+        topic = clean_txt[:42].rstrip(' .,:;')
+        if len(clean_txt) > 42:
+            topic += '…'
+    elif has_images:
+        topic = 'Ekran Görüntüsü İncelemesi'
+    else:
+        topic = 'Destek Talebi'
+    title = f"🛠️ {clean_name} • {topic}"
+    return title[:95]
+
+
+async def _extract_attachments_for_ai(attachments: list, max_images: int = 3):
+    images = []
+    text_snippets = []
+    if not attachments:
+        return images, text_snippets
+
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as dl_client:
+        for att in attachments:
+            url = att.get('url') or att.get('proxy_url')
+            if not url:
+                continue
+            fname = str(att.get('filename') or 'dosya')
+            fname_l = fname.lower()
+            ctype = str(att.get('content_type') or '').lower()
+            size = int(att.get('size') or 0)
+
+            is_img = ctype.startswith('image/') or fname_l.endswith(IMAGE_EXTENSIONS)
+            is_txt = ctype.startswith('text/') or fname_l.endswith(TEXT_LOG_EXTENSIONS)
+
+            if is_img and len(images) < max_images:
+                if size and size > AI_MAX_IMAGE_BYTES:
+                    continue
+                try:
+                    r = await dl_client.get(url)
+                    if r.status_code == 200 and len(r.content) <= AI_MAX_IMAGE_BYTES:
+                        mime = ctype.split(';')[0].strip() if ctype.startswith('image/') else 'image/png'
+                        if mime == 'image/gif':
+                            mime = 'image/png'
+                        images.append({
+                            'mimeType': mime,
+                            'data': base64.b64encode(r.content).decode('ascii')
+                        })
+                except Exception as e:
+                    logging.debug(f"[AI Support] Image download error ({fname}): {e}")
+            elif is_txt and len(text_snippets) < 2:
+                if size and size > AI_MAX_TEXT_BYTES:
+                    continue
+                try:
+                    r = await dl_client.get(url)
+                    if r.status_code == 200 and len(r.content) <= AI_MAX_TEXT_BYTES:
+                        decoded = r.content.decode('utf-8', errors='replace').strip()
+                        if decoded:
+                            text_snippets.append(f"[Ek Dosya: {fname}]\n```\n{decoded[:4500]}\n```")
+                except Exception as e:
+                    logging.debug(f"[AI Support] Text attachment error ({fname}): {e}")
+
+    return images, text_snippets
+
+
+async def _keep_typing(channel_id: str, stop_event: asyncio.Event, http_client: httpx.AsyncClient):
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+    while not stop_event.is_set():
+        try:
+            await http_client.post(
+                f"https://discord.com/api/v10/channels/{channel_id}/typing",
+                headers=headers,
+                timeout=6.0
+            )
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=7.5)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def _send_chunked_message(
+    channel_id: str,
+    text: str,
+    http_client: httpx.AsyncClient,
+    reply_to_msg_id: str = None
+):
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+    clean_text = (text or '').strip()
+    if not clean_text:
+        return
+
+    chunks = []
+    max_len = 1900
+    remaining = clean_text
+    while len(remaining) > max_len:
+        split_at = remaining.rfind('\n', 0, max_len)
+        if split_at < max_len // 2:
+            split_at = remaining.rfind(' ', 0, max_len)
+        if split_at < max_len // 3:
+            split_at = max_len
+        chunks.append(remaining[:split_at].rstrip())
+        remaining = remaining[split_at:].lstrip()
+    if remaining:
+        chunks.append(remaining)
+
+    for idx, chunk in enumerate(chunks):
+        payload = {'content': chunk}
+        if idx == 0 and reply_to_msg_id:
+            payload['message_reference'] = {
+                'message_id': reply_to_msg_id,
+                'channel_id': channel_id,
+                'fail_if_not_exists': False
+            }
+        try:
+            resp = await http_client.post(
+                f"https://discord.com/api/v10/channels/{channel_id}/messages",
+                headers=headers,
+                json=payload,
+                timeout=15.0
+            )
+            if resp.status_code not in (200, 201):
+                logging.warning(f"[AI Support] Send message failed ({resp.status_code}): {resp.text[:180]}")
+        except Exception as e:
+            logging.error(f"[AI Support] Send message error: {e}")
+
+
+async def _resolve_support_target(msg: dict, http_client: httpx.AsyncClient):
+    """
+    Dönüş: (target_channel_id, starter_msg_dict_or_None, owner_id, is_new_thread)
+    Destek kanalı veya altındaki bir destek thread'i değilse (None, None, None, False) döner.
+    """
+    cid = str(msg.get('channel_id', ''))
+    mid = str(msg.get('id', ''))
+    uid = str(msg.get('author', {}).get('id', ''))
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+
+    if cid == EGEVA_BOT_CHANNEL_ID:
+        return cid, None, uid, True
+
+    if cid in non_support_channels:
+        return None, None, None, False
+
+    thread_meta = support_threads.get(cid)
+    if not thread_meta:
+        try:
+            ch_resp = await http_client.get(f"https://discord.com/api/v10/channels/{cid}", headers=headers, timeout=10.0)
+            if ch_resp.status_code != 200:
+                return None, None, None, False
+            ch_data = ch_resp.json()
+            ch_type = ch_data.get('type')
+            parent_id = str(ch_data.get('parent_id', ''))
+            if ch_type in (10, 11, 12) and parent_id == EGEVA_BOT_CHANNEL_ID:
+                owner_id = str(ch_data.get('owner_id', ''))
+                starter_msg = None
+                try:
+                    st_resp = await http_client.get(
+                        f"https://discord.com/api/v10/channels/{EGEVA_BOT_CHANNEL_ID}/messages/{cid}",
+                        headers=headers,
+                        timeout=10.0
+                    )
+                    if st_resp.status_code == 200:
+                        starter_msg = st_resp.json()
+                        owner_id = str(starter_msg.get('author', {}).get('id', '') or owner_id)
+                except Exception:
+                    pass
+                support_threads[cid] = {
+                    'owner_id': owner_id,
+                    'last_active': time.time()
+                }
+                return cid, starter_msg, owner_id, False
+            else:
+                non_support_channels.add(cid)
+                return None, None, None, False
+        except Exception as e:
+            logging.debug(f"[AI Support] Channel inspect error ({cid}): {e}")
+            return None, None, None, False
+
+    thread_meta['last_active'] = time.time()
+    starter_msg = None
+    try:
+        st_resp = await http_client.get(
+            f"https://discord.com/api/v10/channels/{EGEVA_BOT_CHANNEL_ID}/messages/{cid}",
+            headers=headers,
+            timeout=10.0
+        )
+        if st_resp.status_code == 200:
+            starter_msg = st_resp.json()
+    except Exception:
+        pass
+    return cid, starter_msg, thread_meta.get('owner_id', ''), False
+
+
+async def _build_gemini_contents(
+    current_msg: dict,
+    thread_id: str,
+    starter_msg: dict,
+    is_new_thread: bool,
+    http_client: httpx.AsyncClient
+):
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+    history_msgs = []
+
+    if not is_new_thread:
+        if starter_msg:
+            history_msgs.append(starter_msg)
+        try:
+            r = await http_client.get(
+                f"https://discord.com/api/v10/channels/{thread_id}/messages?limit=14",
+                headers=headers,
+                timeout=10.0
+            )
+            if r.status_code == 200:
+                fetched = list(reversed(r.json()))
+                cur_mid = current_msg.get('id')
+                seen_ids = {m.get('id') for m in history_msgs if m.get('id')}
+                for fm in fetched:
+                    fid = fm.get('id')
+                    if fid and fid != cur_mid and fid not in seen_ids:
+                        history_msgs.append(fm)
+                        seen_ids.add(fid)
+        except Exception as e:
+            logging.debug(f"[AI Support] History fetch error ({thread_id}): {e}")
+
+    history_msgs.append(current_msg)
+
+    # Son mesajın ve gerekirse ilk mesajın görsellerini hazırla (maks 3 görsel)
+    latest_atts = list(current_msg.get('attachments', []))
+    ref_msg = current_msg.get('referenced_message')
+    if isinstance(ref_msg, dict) and ref_msg.get('attachments'):
+        latest_atts.extend(ref_msg.get('attachments', []))
+
+    latest_images, latest_texts = await _extract_attachments_for_ai(latest_atts, max_images=3)
+
+    starter_images = []
+    starter_texts = []
+    if not is_new_thread and starter_msg and starter_msg.get('id') != current_msg.get('id') and len(latest_images) < 3:
+        starter_images, starter_texts = await _extract_attachments_for_ai(
+            starter_msg.get('attachments', []),
+            max_images=max(1, 3 - len(latest_images))
+        )
+
+    contents = []
+    for idx, hm in enumerate(history_msgs):
+        m_type = hm.get('type', 0)
+        if m_type not in (0, 19):
+            continue
+        author = hm.get('author', {})
+        is_bot_msg = bool(author.get('bot')) and str(author.get('id')) == APPLICATION_ID
+        if author.get('bot') and not is_bot_msg:
+            continue
+
+        raw_txt = (hm.get('content') or '').strip()
+        raw_txt = re.sub(rf'<@!?{APPLICATION_ID}>', '', raw_txt).strip()
+        role = 'model' if is_bot_msg else 'user'
+        parts = []
+
+        if idx == len(history_msgs) - 1 and role == 'user':
+            ref_note = ''
+            if isinstance(ref_msg, dict):
+                ref_auth = ref_msg.get('author', {}).get('global_name') or ref_msg.get('author', {}).get('username', 'Kullanıcı')
+                ref_body = (ref_msg.get('content') or '').strip()
+                if ref_body:
+                    ref_note = f"[Alıntılanan mesaj ({ref_auth}): {ref_body[:300]}]\n"
+            extra_txt = '\n'.join(latest_texts)
+            combined = '\n'.join(p for p in [ref_note + raw_txt if raw_txt or ref_note else '', extra_txt] if p).strip()
+            if not combined and latest_images:
+                combined = "Bu ekran görüntüsünü inceleyip sorunu veya durumu tespit eder misin?"
+            elif not combined:
+                combined = "Merhaba, bir konuda desteğe ihtiyacım var."
+            for img in latest_images:
+                parts.append({'inlineData': img})
+            if combined:
+                parts.append({'text': combined})
+        else:
+            msg_texts = [raw_txt] if raw_txt else []
+            if starter_msg and hm.get('id') == starter_msg.get('id'):
+                for img in starter_images:
+                    parts.append({'inlineData': img})
+                msg_texts.extend(starter_texts)
+            elif hm.get('attachments'):
+                att_names = [a.get('filename', 'ek') for a in hm.get('attachments', [])]
+                msg_texts.append(f"[Ekli dosyalar: {', '.join(att_names)}]")
+            combined_hist = '\n'.join(t for t in msg_texts if t).strip()
+            if combined_hist:
+                parts.append({'text': combined_hist})
+
+        if not parts:
+            continue
+
+        # Gemini API ardışık aynı rol (user-user / model-model) yerine dönüşümlü rol bekler
+        if contents and contents[-1]['role'] == role:
+            contents[-1]['parts'].extend(parts)
+        else:
+            contents.append({'role': role, 'parts': parts})
+
+    # Gemini ilk turun 'user' olmasını ister
+    while contents and contents[0]['role'] != 'user':
+        contents.pop(0)
+
+    return contents
+
+
+async def _call_gemini_support(contents: list) -> str:
+    if not GEMINI_API_KEY or not contents:
+        return ''
+
+    payload = {
+        'systemInstruction': {
+            'parts': [{'text': AI_SUPPORT_SYSTEM_PROMPT}]
+        },
+        'contents': contents,
+        'generationConfig': {
+            'temperature': 0.45,
+            'maxOutputTokens': 2048
+        }
+    }
+
+    async with httpx.AsyncClient(timeout=35.0) as ai_client:
+        for model_name in GEMINI_MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            for attempt in range(2):
+                try:
+                    resp = await ai_client.post(url, json=payload)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        candidates = data.get('candidates') or []
+                        if candidates:
+                            parts = candidates[0].get('content', {}).get('parts') or []
+                            text_out = ''.join(
+                                p.get('text', '')
+                                for p in parts
+                                if p.get('text') and not p.get('thought')
+                            ).strip()
+                            if text_out:
+                                logging.info(f"[AI Support] Yanıt üretildi ({model_name})")
+                                return text_out
+                        logging.warning(f"[AI Support] {model_name} boş yanıt döndürdü.")
+                        break
+                    elif resp.status_code in (429, 503):
+                        logging.warning(f"[AI Support] {model_name} HTTP {resp.status_code}, yedek modele geçiliyor...")
+                        break
+                    else:
+                        logging.error(f"[AI Support] {model_name} HTTP {resp.status_code}: {resp.text[:200]}")
+                        break
+                except Exception as e:
+                    logging.warning(f"[AI Support] {model_name} deneme {attempt + 1} hatası: {e}")
+                    await asyncio.sleep(0.5)
+
+    return ''
+
+
+async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
+    """#🤖・egeva-bot kanalı ve alt başlıklarında YouTube Katıl üyelerine 7/24 AI destek verir."""
+    if msg.get('webhook_id'):
+        return
+    author = msg.get('author') or {}
+    if author.get('bot'):
+        return
+
+    # Sadece normal mesaj (0) ve yanıt (19) işlenir; thread oluşturma/pin gibi sistem mesajları atlanır
+    if msg.get('type', 0) not in (0, 19):
+        return
+
+    mid = str(msg.get('id', ''))
+    if not mid or mid in ai_processed_msg_set:
+        return
+    if len(ai_processed_msg_ids) == ai_processed_msg_ids.maxlen:
+        oldest = ai_processed_msg_ids[0]
+        ai_processed_msg_set.discard(oldest)
+    ai_processed_msg_ids.append(mid)
+    ai_processed_msg_set.add(mid)
+
+    uid = str(author.get('id', ''))
+    if not uid:
+        return
+
+    target_cid, starter_msg, thread_owner_id, is_new_thread = await _resolve_support_target(msg, http_client)
+    if not target_cid:
+        return
+
+    content_raw = (msg.get('content') or '').strip()
+    attachments = msg.get('attachments') or []
+    if not content_raw and not attachments:
+        return
+
+    member_roles = set(str(r) for r in (msg.get('member') or {}).get('roles', []))
+    if not member_roles and uid != OWNER_USER_ID:
+        member_roles = await _fetch_member_roles(uid, http_client)
+
+    is_member = _is_youtube_or_staff_member(uid, member_roles)
+    is_staff = _is_staff_or_owner(uid, member_roles)
+
+    if not is_member:
+        if is_new_thread:
+            now = time.time()
+            if now - non_member_notice_cooldown.get(uid, 0.0) >= 60.0:
+                non_member_notice_cooldown[uid] = now
+                await _send_chunked_message(
+                    EGEVA_BOT_CHANNEL_ID,
+                    "Bu akıllı destek asistanı yalnızca **YouTube Katıl** üyelerine özeldir. "
+                    "YouTube kanalına Katıl üyesiysen Discord hesabını YouTube ile bağlayarak rolünü otomatik alabilirsin.",
+                    http_client,
+                    reply_to_msg_id=mid
+                )
+        return
+
+    # Mevcut bir destek thread'inde başka bir üye sohbete karışırsa (yetkili hariç) araya girme
+    if not is_new_thread and thread_owner_id and uid != thread_owner_id and not is_staff:
+        return
+
+    now = time.time()
+    if now - ai_user_cooldowns.get(uid, 0.0) < AI_USER_COOLDOWN_SEC:
+        return
+    ai_user_cooldowns[uid] = now
+
+    if not is_staff:
+        today_str = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
+        prev_day, prev_count = ai_daily_usage.get(uid, (today_str, 0))
+        if prev_day != today_str:
+            prev_count = 0
+        if prev_count >= AI_DAILY_LIMIT:
+            await _send_chunked_message(
+                target_cid,
+                f"Günlük destek mesajı limitine ({AI_DAILY_LIMIT}) ulaştın. Yarın tekrar yazabilirsin.",
+                http_client,
+                reply_to_msg_id=mid if is_new_thread else None
+            )
+            return
+        ai_daily_usage[uid] = (today_str, prev_count + 1)
+
+    if not GEMINI_API_KEY:
+        logging.warning("[AI Support] GEMINI_API_KEY ortam değişkeni tanımlı değil!")
+        await _send_chunked_message(
+            target_cid,
+            "Yapay zeka destek servisi şu an yapılandırılıyor, lütfen biraz sonra tekrar dene.",
+            http_client,
+            reply_to_msg_id=mid
+        )
+        return
+
+    display_name = (msg.get('member') or {}).get('nick') or author.get('global_name') or author.get('username') or 'Üye'
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+
+    reply_channel_id = target_cid
+    reply_ref_id = None
+    if is_new_thread:
+        has_images = any(
+            str(a.get('content_type') or '').startswith('image/') or str(a.get('filename') or '').lower().endswith(IMAGE_EXTENSIONS)
+            for a in attachments
+        )
+        thread_title = _make_thread_title(display_name, content_raw, has_images)
+        try:
+            th_resp = await http_client.post(
+                f"https://discord.com/api/v10/channels/{EGEVA_BOT_CHANNEL_ID}/messages/{mid}/threads",
+                headers=headers,
+                json={'name': thread_title, 'auto_archive_duration': 1440},
+                timeout=12.0
+            )
+            if th_resp.status_code in (200, 201):
+                reply_channel_id = str(th_resp.json().get('id', EGEVA_BOT_CHANNEL_ID))
+                support_threads[reply_channel_id] = {
+                    'owner_id': uid,
+                    'last_active': time.time()
+                }
+            else:
+                logging.warning(f"[AI Support] Thread oluşturulamadı ({th_resp.status_code}): {th_resp.text[:160]}")
+                reply_ref_id = mid
+        except Exception as e:
+            logging.warning(f"[AI Support] Thread oluşturma hatası: {e}")
+            reply_ref_id = mid
+    else:
+        reply_ref_id = mid
+
+    stop_typing = asyncio.Event()
+    typing_task = asyncio.create_task(_keep_typing(reply_channel_id, stop_typing, http_client))
+    try:
+        contents = await _build_gemini_contents(
+            msg,
+            reply_channel_id,
+            starter_msg,
+            is_new_thread,
+            http_client
+        )
+        answer = await _call_gemini_support(contents)
+    finally:
+        stop_typing.set()
+        typing_task.cancel()
+
+    if not answer:
+        answer = (
+            "Şu an yapay zeka servisinden yanıt alınamadı. "
+            "Birazdan tekrar dener misin? Sorun devam ederse ekran görüntüsü veya hata detayını tekrar paylaşabilirsin."
+        )
+
+    await _send_chunked_message(reply_channel_id, answer, http_client, reply_to_msg_id=reply_ref_id)
+
+
+# =============================================================================
 # --- YouTube Senkronizasyon Tetikleyicisi (Tüm Duyurular SADECE Onaylıdır) ---
 # =============================================================================
 async def youtube_sync_pinger(http_client: httpx.AsyncClient):
@@ -1566,6 +2158,7 @@ async def handle_health_check(request):
             "last_ack_age_sec": ack_age,
             "reconnects": GATEWAY_STATE["reconnects"],
             "proxy_fallbacks": GATEWAY_STATE["proxy_fallbacks"],
+            "ai_support_enabled": bool(GEMINI_API_KEY),
             "last_error": GATEWAY_STATE["last_error"],
         }, ensure_ascii=False),
         content_type="application/json"
@@ -1690,6 +2283,9 @@ async def gateway_loop():
                                         voice_states[vs['user_id']] = vs['channel_id']
                                     for ch in d.get('channels', []):
                                         cname = ch.get('name', '')
+                                        cid_str = str(ch.get('id', ''))
+                                        if cid_str and cid_str != EGEVA_BOT_CHANNEL_ID and ch.get('type') not in (10, 11, 12):
+                                            non_support_channels.add(cid_str)
                                         if is_trigger_channel_obj(ch):
                                             trigger_channel_ids.add(ch['id'])
                                             active_temp_channels.discard(ch['id'])
@@ -1725,6 +2321,7 @@ async def gateway_loop():
                                 elif t == 'MESSAGE_CREATE':
                                     cache_message(d)
                                     asyncio.create_task(handle_message_security(d, http_client))
+                                    asyncio.create_task(handle_ai_support_message(d, http_client))
                                     if d.get('attachments'):
                                         asyncio.create_task(precache_attachments(d['id'], d['attachments'], http_client))
                                 elif t in ('CHANNEL_DELETE', 'GUILD_ROLE_CREATE', 'GUILD_ROLE_DELETE', 'GUILD_BAN_ADD', 'WEBHOOKS_UPDATE'):
