@@ -1039,10 +1039,11 @@ ai_processed_msg_ids = deque(maxlen=1500)
 ai_processed_msg_set = set()
 ai_user_cooldowns = {}            # user_id -> last_reply_ts
 ai_daily_usage = {}               # user_id -> (YYYY-MM-DD, count)
+quota_notice_cooldown = {}       # user_id -> last_quota_notice_ts
 non_member_notice_cooldown = {}   # user_id -> last_notice_ts
 
 AI_USER_COOLDOWN_SEC = 4.0
-AI_DAILY_LIMIT = 40
+AI_DAILY_LIMIT = 50
 AI_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 AI_MAX_TEXT_BYTES = 40 * 1024
 IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
@@ -1899,12 +1900,14 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
         if prev_day != today_str:
             prev_count = 0
         if prev_count >= AI_DAILY_LIMIT:
-            await _send_chunked_message(
-                target_cid,
-                f"Günlük destek mesajı limitine ({AI_DAILY_LIMIT}) ulaştın. Yarın tekrar yazabilirsin.",
-                http_client,
-                reply_to_msg_id=mid if is_new_thread else None
-            )
+            if now - quota_notice_cooldown.get(uid, 0.0) >= 30.0:
+                quota_notice_cooldown[uid] = now
+                await _send_chunked_message(
+                    target_cid,
+                    f"Günlük **{AI_DAILY_LIMIT}** mesajlık destek kotan doldu, yarın tekrar gel!",
+                    http_client,
+                    reply_to_msg_id=mid
+                )
             return
         ai_daily_usage[uid] = (today_str, prev_count + 1)
 
