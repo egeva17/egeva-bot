@@ -1070,7 +1070,13 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "5. Kullanıcı bu alt başlıkta (thread) sorularına yanıt verdikçe önceki mesajları dikkate alarak adım adım kesin çözüme ilerle.\n"
     "6. Emin olmadığın bir bilgiyi kesinmiş gibi uydurma; doğrulama gerekiyorsa bunu açıkça söyle.\n"
     "7. Cevapların Discord'da rahat okunacak şekilde düzenli, gereksiz uzatmadan uzak ve doğrudan çözüme odaklı olsun.\n"
-    "8. Sorun çözüldüğünde kullanıcıya başlığı kapatıp temizlemek için 'çözüldü' yazabileceğini kısaca hatırlatabilirsin."
+    "8. Sorun çözüldüğünde kullanıcıya başlığı kapatıp temizlemek için 'çözüldü' yazabileceğini kısaca hatırlatabilirsin.\n\n"
+    "DEAD BY DAYLIGHT RESMİ İSİM VE DİZİLİM KURALI (ÇOK ÖNEMLİ):\n"
+    "- Dead by Daylight perk (avantaj), katil, kurban, eklenti ve dizilim isimlerinde ASLA kafandan kelimesi kelimesine Türkçe çeviri yapma "
+    "(örneğin 'Dead Hard' için asla 'Ölü Sert' deme; sitedeki resmi Türkçe adı 'Kum Torbası'dır).\n"
+    "- Sana verilen `egeva.tr` resmi veritabanındaki birebir Türkçe ve İngilizce isimleri kullan (örnek format: `Kum Torbası (Dead Hard)`).\n"
+    "- Kullanıcı dizilim (build) istediğinde öncelikle `egeva.tr` dizilim veritabanındaki hazır dizilimleri ve eklentileri (addons) resmi Türkçe isimleriyle öner; "
+    "özel bir kombinasyon önermen gerekirse de yalnızca resmi sözlükteki Türkçe perk isimlerini kullan."
 )
 
 
@@ -1089,6 +1095,219 @@ def _is_resolved_command(text: str) -> bool:
     cleaned = re.sub(r'[^\w\sçğıöşü]', ' ', cleaned)
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
     return cleaned in RESOLVED_TRIGGER_PHRASES
+
+
+# --- egeva.tr Canlı DBD Perk / Katil / Dizilim Önbelleği ---
+_DBD_TR_TRANS = str.maketrans('çğıöşüÇĞİÖŞÜ', 'cgiosuCGIOSU')
+egeva_dbd_cache = {
+    'loaded_at': 0.0,
+    'perk_glossary': '',
+    'perk_names_norm': set(),
+    'killer_glossary': '',
+    'killer_lookup': {},       # norm_name -> killer_slug
+    'killer_details': {},      # killer_slug -> formatted detail + builds text
+    'survivor_builds': '',
+}
+_egeva_dbd_lock = asyncio.Lock()
+
+DBD_TRIGGER_KEYWORDS = (
+    'dbd', 'dead by daylight', 'perk', 'avantaj', 'katil', 'kurban', 'survivor',
+    'killer', 'build', 'dizilim', 'eklenti', 'addon', 'add-on', 'jenerator',
+    'totem', 'efsun', 'hex', 'boon', 'kanca', 'hook', 'palet', 'kovalamaca',
+    'sirlarmabedi', 'sirlar mabedi', 'shrine', 'kan puani', 'bloodpoint', 'prestij',
+)
+
+
+def _norm_dbd(text: str) -> str:
+    if not text:
+        return ''
+    t = text.translate(_DBD_TR_TRANS).lower()
+    t = re.sub(r'[^a-z0-9\s]', ' ', t)
+    return re.sub(r'\s+', ' ', t).strip()
+
+
+async def _ensure_egeva_dbd_cache(http_client: httpx.AsyncClient):
+    now = time.time()
+    if egeva_dbd_cache['perk_glossary'] and (now - egeva_dbd_cache['loaded_at']) < 21600:
+        return
+
+    async with _egeva_dbd_lock:
+        now = time.time()
+        if egeva_dbd_cache['perk_glossary'] and (now - egeva_dbd_cache['loaded_at']) < 21600:
+            return
+        try:
+            r_perks, r_killers, r_builds = await asyncio.gather(
+                http_client.get('https://egeva.tr/api/perks.json', timeout=15.0),
+                http_client.get('https://egeva.tr/api/killers.json', timeout=15.0),
+                http_client.get('https://egeva.tr/api/builds_db.json', timeout=15.0),
+            )
+        except Exception as e:
+            logging.warning(f"[DBD Cache] egeva.tr veri çekme hatası: {e}")
+            return
+
+        # 1. Perks
+        if r_perks.status_code == 200:
+            try:
+                raw_perks = r_perks.json()
+                uniq_perks = {}
+                perk_norms = set()
+                for p in raw_perks.values():
+                    en = (p.get('en') or '').strip()
+                    tr = (p.get('tr') or '').strip()
+                    role = (p.get('role') or '').strip()
+                    if en and tr and en not in uniq_perks:
+                        uniq_perks[en] = f"{tr} ({en}) [{role}]"
+                        n_en = _norm_dbd(en)
+                        n_tr = _norm_dbd(tr)
+                        if len(n_en) >= 5:
+                            perk_norms.add(n_en)
+                        if len(n_tr) >= 5:
+                            perk_norms.add(n_tr)
+                egeva_dbd_cache['perk_glossary'] = '\n'.join(sorted(uniq_perks.values()))
+                egeva_dbd_cache['perk_names_norm'] = perk_norms
+            except Exception as e:
+                logging.warning(f"[DBD Cache] perks.json parse hatası: {e}")
+
+        # 2. Killers + Builds
+        killers_data = {}
+        if r_killers.status_code == 200:
+            try:
+                killers_data = r_killers.json()
+            except Exception as e:
+                logging.warning(f"[DBD Cache] killers.json parse hatası: {e}")
+
+        builds_data = {}
+        if r_builds.status_code == 200:
+            try:
+                builds_data = r_builds.json()
+            except Exception as e:
+                logging.warning(f"[DBD Cache] builds_db.json parse hatası: {e}")
+
+        killer_lines = []
+        killer_lookup = {}
+        killer_details = {}
+        builds_by_killer = builds_data.get('killers') or {}
+
+        for slug, k in killers_data.items():
+            name_tr = (k.get('name') or '').strip()
+            name_en = (k.get('name_en') or '').strip()
+            tier = (k.get('tier') or '').strip()
+            speed = (k.get('speed') or '').strip()
+            atk = (k.get('attackType') or '').strip()
+            tr_rad = (k.get('terrorRadius') or '').strip()
+            killer_lines.append(f"{name_tr} ({name_en}) | {tier} | {speed} | {atk}")
+
+            aliases = {
+                _norm_dbd(slug),
+                _norm_dbd(name_tr),
+                _norm_dbd(name_en),
+            }
+            if name_en.lower().startswith('the '):
+                aliases.add(_norm_dbd(name_en[4:]))
+            for al in aliases:
+                if al and len(al) >= 3:
+                    killer_lookup[al] = slug
+
+            detail_parts = [
+                f"### {name_tr} ({name_en}) — {tier}, Hız: {speed}, Terör Yarıçapı: {tr_rad}, Saldırı: {atk}"
+            ]
+            kb = builds_by_killer.get(slug, {})
+            for b in kb.get('builds', [])[:6]:
+                b_title = b.get('title', 'Dizilim')
+                b_desc = (b.get('description') or '').strip()
+                addons = ', '.join(b.get('addons') or [])
+                perks_str = ', '.join(
+                    f"{pk.get('name_tr')} ({pk.get('name_en')})"
+                    for pk in (b.get('perks') or [])
+                    if pk.get('name_tr')
+                )
+                line = f"- **{b_title}**: {perks_str}"
+                if addons:
+                    line += f" | Eklentiler: {addons}"
+                if b_desc:
+                    line += f" ({b_desc})"
+                detail_parts.append(line)
+            killer_details[slug] = '\n'.join(detail_parts)
+
+        if killer_lines:
+            egeva_dbd_cache['killer_glossary'] = '\n'.join(sorted(killer_lines))
+            egeva_dbd_cache['killer_lookup'] = killer_lookup
+            egeva_dbd_cache['killer_details'] = killer_details
+
+        # 3. Survivor Builds
+        surv_builds = builds_data.get('survivor') or []
+        surv_lines = []
+        for sb in surv_builds[:25]:
+            s_title = sb.get('title', 'Dizilim')
+            s_cat = sb.get('category', '')
+            s_desc = (sb.get('description') or '').strip()
+            perks_str = ', '.join(
+                f"{pk.get('name_tr')} ({pk.get('name_en')})"
+                for pk in (sb.get('perks') or [])
+                if pk.get('name_tr')
+            )
+            prefix = f"[{s_cat}] " if s_cat else ""
+            line = f"- {prefix}**{s_title}**: {perks_str}"
+            if s_desc:
+                line += f" ({s_desc})"
+            surv_lines.append(line)
+        if surv_lines:
+            egeva_dbd_cache['survivor_builds'] = '\n'.join(surv_lines)
+
+        egeva_dbd_cache['loaded_at'] = time.time()
+        logging.info(
+            f"[DBD Cache] Yüklendi: {len(egeva_dbd_cache['perk_names_norm'])} perk anahtarı, "
+            f"{len(killer_details)} katil."
+        )
+
+
+async def _build_egeva_dbd_context(contents: list, http_client: httpx.AsyncClient) -> str:
+    await _ensure_egeva_dbd_cache(http_client)
+    if not egeva_dbd_cache['perk_glossary']:
+        return ''
+
+    user_texts = []
+    for item in contents[-6:]:
+        for p in item.get('parts', []):
+            if p.get('text'):
+                user_texts.append(p['text'])
+    combined_norm = _norm_dbd(' '.join(user_texts))
+    if not combined_norm:
+        return ''
+
+    matched_slugs = []
+    padded = f" {combined_norm} "
+    for alias, slug in egeva_dbd_cache['killer_lookup'].items():
+        if f" {alias} " in padded and slug not in matched_slugs:
+            matched_slugs.append(slug)
+
+    is_dbd = (
+        bool(matched_slugs)
+        or any(kw in combined_norm for kw in DBD_TRIGGER_KEYWORDS)
+        or any(f" {pn} " in padded for pn in egeva_dbd_cache['perk_names_norm'])
+    )
+    if not is_dbd:
+        return ''
+
+    sections = [
+        "=== EGEVA.TR RESMİ DEAD BY DAYLIGHT VERİTABANI ===",
+        "Katil ve perk isimlerini YALNIZCA aşağıdaki resmi listeden birebir Türkçe adıyla kullan:",
+    ]
+    if egeva_dbd_cache['killer_glossary']:
+        sections.append("\n[RESMİ KATİL LİSTESİ]\n" + egeva_dbd_cache['killer_glossary'])
+
+    if matched_slugs:
+        for slug in matched_slugs[:3]:
+            detail = egeva_dbd_cache['killer_details'].get(slug)
+            if detail:
+                sections.append("\n[SEÇİLİ KATİL VE HAZIR EGEVA.TR DİZİLİMLERİ]\n" + detail)
+
+    if any(w in combined_norm for w in ('kurban', 'survivor', 'dizilim', 'build', 'perk', 'avantaj')) and not matched_slugs:
+        if egeva_dbd_cache['survivor_builds']:
+            sections.append("\n[HAZIR EGEVA.TR KURBAN DİZİLİMLERİ]\n" + egeva_dbd_cache['survivor_builds'])
+
+    sections.append("\n[RESMİ PERK SÖZLÜĞÜ (TR / EN)]\n" + egeva_dbd_cache['perk_glossary'])
+    return '\n'.join(sections)
 
 
 def _is_youtube_or_staff_member(uid: str, member_roles: set) -> bool:
@@ -1423,13 +1642,17 @@ async def _build_gemini_contents(
     return contents
 
 
-async def _call_gemini_support(contents: list) -> str:
+async def _call_gemini_support(contents: list, extra_system_context: str = '') -> str:
     if not GEMINI_API_KEY or not contents:
         return ''
 
+    full_system = AI_SUPPORT_SYSTEM_PROMPT
+    if extra_system_context:
+        full_system = f"{AI_SUPPORT_SYSTEM_PROMPT}\n\n{extra_system_context}"
+
     payload = {
         'systemInstruction': {
-            'parts': [{'text': AI_SUPPORT_SYSTEM_PROMPT}]
+            'parts': [{'text': full_system}]
         },
         'contents': contents,
         'generationConfig': {
@@ -1628,7 +1851,8 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
             is_new_thread,
             http_client
         )
-        answer = await _call_gemini_support(contents)
+        dbd_context = await _build_egeva_dbd_context(contents, http_client)
+        answer = await _call_gemini_support(contents, extra_system_context=dbd_context)
     finally:
         stop_typing.set()
         typing_task.cancel()
@@ -2239,6 +2463,7 @@ async def gateway_loop():
 
     async with ResilientDiscordClient(timeout=20.0) as http_client:
         await warm_cache(http_client)
+        asyncio.create_task(_ensure_egeva_dbd_cache(http_client))
         await refresh_invites(http_client)
         await cleanup_orphaned_voice_channels(http_client)
         mod_role_id, mod_role_status = await ensure_modva_role(http_client)
