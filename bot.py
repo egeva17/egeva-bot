@@ -1069,8 +1069,26 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "'Arka planda ReShade, MSI Afterburner veya antivirüs açık mı?').\n"
     "5. Kullanıcı bu alt başlıkta (thread) sorularına yanıt verdikçe önceki mesajları dikkate alarak adım adım kesin çözüme ilerle.\n"
     "6. Emin olmadığın bir bilgiyi kesinmiş gibi uydurma; doğrulama gerekiyorsa bunu açıkça söyle.\n"
-    "7. Cevapların Discord'da rahat okunacak şekilde düzenli, gereksiz uzatmadan uzak ve doğrudan çözüme odaklı olsun."
+    "7. Cevapların Discord'da rahat okunacak şekilde düzenli, gereksiz uzatmadan uzak ve doğrudan çözüme odaklı olsun.\n"
+    "8. Sorun çözüldüğünde kullanıcıya başlığı kapatıp temizlemek için 'çözüldü' yazabileceğini kısaca hatırlatabilirsin."
 )
+
+
+RESOLVED_TRIGGER_PHRASES = {
+    'çözüldü', 'cozuldu', 'sorun çözüldü', 'sorun cozuldu',
+    'tamam çözüldü', 'tamam cozuldu', 'teşekkürler çözüldü', 'tesekkurler cozuldu',
+    'çözüldü teşekkürler', 'cozuldu tesekkurler', 'çözüldü sağol', 'cozuldu sagol',
+    'halledildi', 'konu kapandı', 'konu kapandi', 'başlığı kapat', 'basligi kapat',
+}
+
+
+def _is_resolved_command(text: str) -> bool:
+    if not text:
+        return False
+    cleaned = re.sub(rf'<@!?{APPLICATION_ID}>', '', text).strip().lower()
+    cleaned = re.sub(r'[^\w\sçğıöşü]', ' ', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned in RESOLVED_TRIGGER_PHRASES
 
 
 def _is_youtube_or_staff_member(uid: str, member_roles: set) -> bool:
@@ -1513,6 +1531,30 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
     if not is_new_thread and thread_owner_id and uid != thread_owner_id and not is_staff:
         return
 
+    # Destek başlığı içinde "çözüldü" yazılırsa başlığı 5 sn içinde sil
+    if not is_new_thread and _is_resolved_command(content_raw):
+        await _send_chunked_message(
+            target_cid,
+            "✅ Sorun çözüldü olarak işaretlendi. Bu destek başlığı **5 saniye** içinde siliniyor...",
+            http_client,
+            reply_to_msg_id=mid
+        )
+        await asyncio.sleep(5)
+        try:
+            del_resp = await http_client.delete(
+                f"https://discord.com/api/v10/channels/{target_cid}",
+                headers={'Authorization': f'Bot {BOT_TOKEN}'},
+                timeout=10.0
+            )
+            if del_resp.status_code in (200, 204):
+                support_threads.pop(target_cid, None)
+                logging.info(f"[AI Support] Çözülen destek başlığı silindi: {target_cid}")
+            else:
+                logging.warning(f"[AI Support] Başlık silinemedi ({del_resp.status_code}): {del_resp.text[:140]}")
+        except Exception as e:
+            logging.error(f"[AI Support] Başlık silme hatası: {e}")
+        return
+
     now = time.time()
     if now - ai_user_cooldowns.get(uid, 0.0) < AI_USER_COOLDOWN_SEC:
         return
@@ -1558,7 +1600,7 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
             th_resp = await http_client.post(
                 f"https://discord.com/api/v10/channels/{EGEVA_BOT_CHANNEL_ID}/messages/{mid}/threads",
                 headers=headers,
-                json={'name': thread_title, 'auto_archive_duration': 1440},
+                json={'name': thread_title, 'auto_archive_duration': 60},
                 timeout=12.0
             )
             if th_resp.status_code in (200, 201):
