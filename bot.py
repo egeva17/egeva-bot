@@ -1042,16 +1042,44 @@ non_support_channels = set()      # AI destek kapsamı dışındaki kanal ID ön
 ai_processed_msg_ids = deque(maxlen=1500)
 ai_processed_msg_set = set()
 ai_user_cooldowns = {}            # user_id -> last_reply_ts
-ai_daily_usage = {}               # user_id -> (YYYY-MM-DD, count)
+ai_user_burst_tracker = defaultdict(deque)  # user_id -> deque[timestamps]
+ai_daily_usage = {}               # user_id -> [YYYY-MM-DD, count]
 quota_notice_cooldown = {}       # user_id -> last_quota_notice_ts
 non_member_notice_cooldown = {}   # user_id -> last_notice_ts
 
 AI_USER_COOLDOWN_SEC = 4.0
+AI_BURST_LIMIT = 12               # 10 dakikada en fazla 12 mesaj
+AI_BURST_WINDOW_SEC = 600.0
 AI_DAILY_LIMIT = 50
+AI_USAGE_FILE = os.path.join(BASE_DIR, 'ai_usage.json')
 AI_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 AI_MAX_TEXT_BYTES = 40 * 1024
 IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
 TEXT_LOG_EXTENSIONS = ('.txt', '.log', '.ini', '.cfg', '.json', '.md', '.csv')
+
+
+def _load_ai_usage():
+    try:
+        if os.path.isfile(AI_USAGE_FILE):
+            with open(AI_USAGE_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(v, (list, tuple)) and len(v) == 2:
+                        ai_daily_usage[str(k)] = [str(v[0]), int(v[1])]
+    except Exception as e:
+        logging.debug(f"[AI Support] Usage load error: {e}")
+
+
+def _save_ai_usage():
+    try:
+        with open(AI_USAGE_FILE, 'w', encoding='utf-8') as f:
+            json.dump(ai_daily_usage, f)
+    except Exception as e:
+        logging.debug(f"[AI Support] Usage save error: {e}")
+
+
+_load_ai_usage()
 
 AI_SUPPORT_SYSTEM_PROMPT = (
     "Sen Egeva Discord topluluğunun resmi 7/24 Akıllı Destek ve Çözüm Asistanısın.\n"
@@ -2054,12 +2082,12 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
     ai_user_cooldowns[uid] = now
 
     if not is_staff:
-        today_str = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
-        prev_day, prev_count = ai_daily_usage.get(uid, (today_str, 0))
-        if prev_day != today_str:
+        today_tr = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).strftime('%Y-%m-%d')
+        prev_day, prev_count = ai_daily_usage.get(uid, [today_tr, 0])
+        if prev_day != today_tr:
             prev_count = 0
         if prev_count >= AI_DAILY_LIMIT:
-            if now - quota_notice_cooldown.get(uid, 0.0) >= 30.0:
+            if now - quota_notice_cooldown.get(uid, 0.0) >= 60.0:
                 quota_notice_cooldown[uid] = now
                 await _send_chunked_message(
                     target_cid,
@@ -2068,7 +2096,24 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
                     reply_to_msg_id=mid
                 )
             return
-        ai_daily_usage[uid] = (today_str, prev_count + 1)
+
+        bdq = ai_user_burst_tracker[uid]
+        while bdq and (now - bdq[0]) > AI_BURST_WINDOW_SEC:
+            bdq.popleft()
+        if len(bdq) >= AI_BURST_LIMIT:
+            if now - quota_notice_cooldown.get(uid, 0.0) >= 30.0:
+                quota_notice_cooldown[uid] = now
+                await _send_chunked_message(
+                    target_cid,
+                    "Çok hızlı arka arkaya soru soruyorsun, lütfen biraz bekle.",
+                    http_client,
+                    reply_to_msg_id=mid
+                )
+            return
+
+        bdq.append(now)
+        ai_daily_usage[uid] = [today_tr, prev_count + 1]
+        _save_ai_usage()
 
     if not GEMINI_API_KEY:
         logging.warning("[AI Support] GEMINI_API_KEY ortam değişkeni tanımlı değil!")
