@@ -1749,12 +1749,19 @@ def _extract_ai_output_files(text: str):
         if ext not in SAFE_UPLOAD_EXTENSIONS:
             safe_name = safe_name.rsplit('.', 1)[0] + '.txt'
         body = (match.group(2) or '').strip('\r\n')
+        # Gemini dosya içeriğini ```...``` kod bloğu içine aldıysa dış çitleri temizle
+        fence_m = re.match(r'^```[a-zA-Z0-9_-]*\r?\n(.*?)\r?\n```\s*$', body, flags=re.DOTALL)
+        if fence_m:
+            body = fence_m.group(1)
         raw_bytes = body.encode('utf-8')
         if body and len(raw_bytes) <= 100 * 1024 and len(files) < 3:
             files.append((safe_name, raw_bytes))
         return ''
 
     cleaned = re.sub(r'\[\[FILE:([^\]]+)\]\](.*?)\[\[/FILE\]\]', _repl, text, flags=re.DOTALL).strip()
+    # Eğer [[FILE:...]] açılıp [[/FILE]] kapanmadan yanıt bittiyse kalanını da dosya olarak yakala
+    if '[[FILE:' in cleaned:
+        cleaned = re.sub(r'\[\[FILE:([^\]]+)\]\](.*)$', _repl, cleaned, flags=re.DOTALL).strip()
     if not cleaned and files:
         cleaned = "İstediğin dosya hazır:"
     return cleaned, files
@@ -2057,7 +2064,7 @@ async def _call_gemini_support(contents: list, extra_system_context: str = '') -
         'contents': contents,
         'generationConfig': {
             'temperature': 0.45,
-            'maxOutputTokens': 2048
+            'maxOutputTokens': 8192
         }
     }
 
