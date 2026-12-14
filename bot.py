@@ -40,12 +40,13 @@ EGEVA_BOT_CHANNEL_ID = '1581709394880495739'     # 🤖・egeva-bot (YouTube Kat
 PERMANENT_VOICE_CHANNELS = {'1581372203851579574', '1403352465029730365', TRIGGER_CHANNEL_ID}
 PORT = int(os.environ.get('PORT', 10000))
 
-# YouTube Katıl Rolleri (Discord YouTube entegrasyonu tarafından verilen tüm üye katmanları)
+# YouTube Katıl + Sunucu Destekçisi (Booster / Zenginler) Rolleri
 YOUTUBE_MEMBER_ROLE_IDS = {
     '1569742571154968758',  # YouTube Katıl
     '1569742571154968759',  # 🎒 ÖğrenciVa
     '1569742571154968760',  # ⚡ UzmanVa
     '1569742571154968761',  # 👑 PatronVa
+    '1403085965945344111',  # Zenginler (Sunucu Booster)
 }
 
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
@@ -1083,7 +1084,7 @@ _load_ai_usage()
 
 AI_SUPPORT_SYSTEM_PROMPT = (
     "Sen Egeva Discord topluluğunun resmi 7/24 Akıllı Destek ve Çözüm Asistanısın.\n"
-    "Yalnızca YouTube Katıl üyelerine yardımcı olursun.\n\n"
+    "Yalnızca YouTube Katıl üyelerine ve sunucuya boost basanlara (Zenginler) yardımcı olursun.\n\n"
     "EGEVA HAKKINDA (BİRİ 'egeva' YAZARSA VEYA EGEVA'YI SORARSA):\n"
     "- Egeva; bu topluluğun kurucusu, Dead by Daylight içerik üreticisi (YouTube: @egevadbd) ve yazılımcıdır.\n"
     "- Türkiye'deki DBD oyuncularına rehberlik etmekle kalmayıp `egeva.tr` platformunu, Akıllı Dizilim motorunu, Egeva DBD Toolkit ve Egeva Disk Explorer gibi ücretsiz araçları sıfırdan geliştirmiştir.\n"
@@ -1743,6 +1744,7 @@ async def _send_chunked_message(
     if remaining:
         chunks.append(remaining)
 
+    last_sent_id = None
     for idx, chunk in enumerate(chunks):
         payload = {'content': chunk}
         if idx == 0 and reply_to_msg_id:
@@ -1760,8 +1762,52 @@ async def _send_chunked_message(
             )
             if resp.status_code not in (200, 201):
                 logging.warning(f"[AI Support] Send message failed ({resp.status_code}): {resp.text[:180]}")
+            else:
+                sent_id = resp.json().get('id')
+                if sent_id and idx == 0:
+                    last_sent_id = str(sent_id)
         except Exception as e:
             logging.error(f"[AI Support] Send message error: {e}")
+    return last_sent_id
+
+
+async def _delete_support_thread_and_starter(thread_id: str, http_client: httpx.AsyncClient):
+    """Destek alt başlığını ve ona bağlı #egeva-bot ana mesajını birlikte siler."""
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+    support_threads.pop(thread_id, None)
+    try:
+        del_th = await http_client.delete(
+            f"https://discord.com/api/v10/channels/{thread_id}",
+            headers=headers,
+            timeout=10.0
+        )
+        if del_th.status_code not in (200, 204, 404):
+            logging.warning(f"[AI Support] Alt başlık silinemedi ({del_th.status_code}): {del_th.text[:140]}")
+    except Exception as e:
+        logging.debug(f"[AI Support] Alt başlık silme hatası ({thread_id}): {e}")
+
+    try:
+        del_msg = await http_client.delete(
+            f"https://discord.com/api/v10/channels/{EGEVA_BOT_CHANNEL_ID}/messages/{thread_id}",
+            headers=headers,
+            timeout=10.0
+        )
+        if del_msg.status_code in (200, 204):
+            logging.info(f"[AI Support] Alt başlık ve ana mesaj temizlendi: {thread_id}")
+    except Exception as e:
+        logging.debug(f"[AI Support] Ana mesaj silme hatası ({thread_id}): {e}")
+
+
+async def handle_support_thread_update(d: dict, http_client: httpx.AsyncClient):
+    """Alt başlık kapandığında/arşivlendiğinde hem başlığı hem bağlı ana mesajı temizler."""
+    if str(d.get('parent_id', '')) != EGEVA_BOT_CHANNEL_ID:
+        return
+    tid = str(d.get('id', ''))
+    if not tid:
+        return
+    meta = d.get('thread_metadata') or {}
+    if meta.get('archived') or meta.get('locked'):
+        await _delete_support_thread_and_starter(tid, http_client)
 
 
 async def _resolve_support_target(msg: dict, http_client: httpx.AsyncClient):
@@ -2036,19 +2082,22 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
 
     if not is_member:
         if is_new_thread:
+            asyncio.create_task(_delete_msg_later(EGEVA_BOT_CHANNEL_ID, mid, 15, http_client))
             now = time.time()
             if now - non_member_notice_cooldown.get(uid, 0.0) >= 60.0:
                 non_member_notice_cooldown[uid] = now
-                await _send_chunked_message(
+                warn_mid = await _send_chunked_message(
                     EGEVA_BOT_CHANNEL_ID,
-                    "Bu akıllı destek asistanı yalnızca **YouTube Katıl** üyelerine özeldir. "
-                    "YouTube kanalına Katıl üyesiysen Discord hesabını YouTube ile bağlayarak rolünü otomatik alabilirsin.",
+                    "Bu akıllı destek asistanı yalnızca **YouTube Katıl** üyelerine ve **Sunucu Destekçilerine (Booster)** özeldir. "
+                    "YouTube Katıl üyesiysen Discord hesabını YouTube ile bağlayarak veya sunucuya boost basarak kullanabilirsin.",
                     http_client,
                     reply_to_msg_id=mid
                 )
+                if warn_mid:
+                    asyncio.create_task(_delete_msg_later(EGEVA_BOT_CHANNEL_ID, warn_mid, 15, http_client))
         return
 
-    # Destek başlığı içinde başlık sahibi veya yetkili "çözüldü" yazarsa başlığı 5 sn içinde sil
+    # Destek başlığı içinde başlık sahibi veya yetkili "çözüldü" yazarsa başlığı ve ana mesajı 5 sn içinde sil
     if not is_new_thread and _is_resolved_command(content_raw) and (not thread_owner_id or uid == thread_owner_id or is_staff):
         await _send_chunked_message(
             target_cid,
@@ -2057,19 +2106,7 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
             reply_to_msg_id=mid
         )
         await asyncio.sleep(5)
-        try:
-            del_resp = await http_client.delete(
-                f"https://discord.com/api/v10/channels/{target_cid}",
-                headers={'Authorization': f'Bot {BOT_TOKEN}'},
-                timeout=10.0
-            )
-            if del_resp.status_code in (200, 204):
-                support_threads.pop(target_cid, None)
-                logging.info(f"[AI Support] Çözülen destek başlığı silindi: {target_cid}")
-            else:
-                logging.warning(f"[AI Support] Başlık silinemedi ({del_resp.status_code}): {del_resp.text[:140]}")
-        except Exception as e:
-            logging.error(f"[AI Support] Başlık silme hatası: {e}")
+        await _delete_support_thread_and_starter(target_cid, http_client)
         return
 
     # Mevcut bir destek thread'inde yalnızca konuyu açan kişiye yanıt ver (yetkili dahil başkasına yanıt verme)
@@ -2888,6 +2925,11 @@ async def gateway_loop():
                                         trigger_channel_ids.add(d['id'])
                                         active_temp_channels.discard(d['id'])
                                     asyncio.create_task(check_anti_nuke(t, d, http_client))
+                                elif t == 'THREAD_UPDATE':
+                                    asyncio.create_task(handle_support_thread_update(d, http_client))
+                                elif t == 'THREAD_DELETE':
+                                    if str(d.get('parent_id', '')) == EGEVA_BOT_CHANNEL_ID and d.get('id'):
+                                        asyncio.create_task(_delete_support_thread_and_starter(str(d['id']), http_client))
                                 elif t == 'GUILD_MEMBER_ADD':
                                     asyncio.create_task(handle_member_join(d, http_client))
                                 elif t == 'GUILD_MEMBER_REMOVE':
