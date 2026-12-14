@@ -1049,9 +1049,10 @@ quota_notice_cooldown = {}       # user_id -> last_quota_notice_ts
 non_member_notice_cooldown = {}   # user_id -> last_notice_ts
 
 AI_USER_COOLDOWN_SEC = 4.0
-AI_BURST_LIMIT = 12               # 10 dakikada en fazla 12 mesaj
+AI_BURST_LIMIT = 8                # 10 dakikada en fazla 8 mesaj
 AI_BURST_WINDOW_SEC = 600.0
 AI_DAILY_LIMIT = 50
+BOT_QUOTA_URL = os.environ.get('BOT_QUOTA_URL', 'https://egeva.tr/api/bot_quota.php')
 AI_USAGE_FILE = os.path.join(BASE_DIR, 'ai_usage.json')
 AI_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 AI_MAX_TEXT_BYTES = 40 * 1024
@@ -2322,21 +2323,6 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
     ai_user_cooldowns[uid] = now
 
     if not is_staff:
-        today_tr = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).strftime('%Y-%m-%d')
-        prev_day, prev_count = ai_daily_usage.get(uid, [today_tr, 0])
-        if prev_day != today_tr:
-            prev_count = 0
-        if prev_count >= AI_DAILY_LIMIT:
-            if now - quota_notice_cooldown.get(uid, 0.0) >= 60.0:
-                quota_notice_cooldown[uid] = now
-                await _send_chunked_message(
-                    target_cid,
-                    f"Günlük **{AI_DAILY_LIMIT}** mesajlık destek kotan doldu, yarın tekrar gel!",
-                    http_client,
-                    reply_to_msg_id=mid
-                )
-            return
-
         bdq = ai_user_burst_tracker[uid]
         while bdq and (now - bdq[0]) > AI_BURST_WINDOW_SEC:
             bdq.popleft()
@@ -2351,9 +2337,46 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
                 )
             return
 
+        today_tr = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).strftime('%Y-%m-%d')
+        quota_allowed = None
+        if BOT_QUOTA_URL and BOT_PROXY_SECRET:
+            try:
+                q_resp = await http_client.post(
+                    BOT_QUOTA_URL,
+                    headers={'X-Bot-Proxy-Key': BOT_PROXY_SECRET},
+                    json={'uid': uid, 'day': today_tr, 'limit': AI_DAILY_LIMIT, 'mode': 'consume'},
+                    timeout=6.0,
+                )
+                if q_resp.status_code == 200:
+                    q_data = q_resp.json()
+                    quota_allowed = bool(q_data.get('allowed', True))
+                    ai_daily_usage[uid] = [today_tr, int(q_data.get('count', 0))]
+            except Exception as qe:
+                logging.debug(f"[AI Support] Remote quota check error: {qe}")
+
+        if quota_allowed is None:
+            prev_day, prev_count = ai_daily_usage.get(uid, [today_tr, 0])
+            if prev_day != today_tr:
+                prev_count = 0
+            if prev_count >= AI_DAILY_LIMIT:
+                quota_allowed = False
+            else:
+                quota_allowed = True
+                ai_daily_usage[uid] = [today_tr, prev_count + 1]
+                _save_ai_usage()
+
+        if not quota_allowed:
+            if now - quota_notice_cooldown.get(uid, 0.0) >= 60.0:
+                quota_notice_cooldown[uid] = now
+                await _send_chunked_message(
+                    target_cid,
+                    f"Günlük **{AI_DAILY_LIMIT}** mesajlık destek kotan doldu, yarın tekrar gel!",
+                    http_client,
+                    reply_to_msg_id=mid
+                )
+            return
+
         bdq.append(now)
-        ai_daily_usage[uid] = [today_tr, prev_count + 1]
-        _save_ai_usage()
 
     if not GEMINI_API_KEY:
         logging.warning("[AI Support] GEMINI_API_KEY ortam değişkeni tanımlı değil!")
