@@ -1144,7 +1144,10 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "  1. Tüm HTML element `id`leri JS'deki `getElementById`/`querySelector` çağrılarıyla birebir eşleşiyor mu?\n"
     "  2. Canvas oyunlarında `canvas.width` ve `canvas.height` açıkça verilmiş mi, top/oyuncu/rakip başlangıç konumları tuval içinde mi, `requestAnimationFrame` döngüsü başlatılıyor mu?\n"
     "  3. Skor, çarpışma (duvar vs raket), cooldown ve zamanlayıcılar (`Date.now()` veya `dt`) hatasız çalışıyor mu?\n"
-    "  4. `<script>`, `</body>`, `</html>` ve tüm süslü parantezler `{}` eksiksiz kapatılmış mı? Yarım veya bozuk kodu asla gönderme."
+    "  4. `<script>`, `</body>`, `</html>` ve tüm süslü parantezler `{}` eksiksiz kapatılmış mı? Yarım veya bozuk kodu asla gönderme.\n"
+    "- MEVCUT KODU GELİŞTİRME VE HATA DÜZELTME KURALI (ÇOK ÖNEMLİ): Bu alt başlıkta daha önce bir kod/HTML/oyun dosyası paylaştıysan ve kullanıcı hata bildirir veya yeni özellik/değişiklik isterse, "
+    "ASLA sıfırdan bambaşka bir oyun veya sıfırdan farklı bir tasarım yazma! Geçmiş mesajlarda sana verilen mevcut dosya kodunu birebir temel al, "
+    "hatayı mevcut kodun içinde bulup düzelt veya istenen yeni özelliği mevcut kodun üzerine ekleyip güncel halini gönder."
 )
 
 
@@ -2041,6 +2044,37 @@ async def _build_gemini_contents(
             max_images=max(1, 3 - len(latest_images))
         )
 
+    # Geçmişteki en son kod/metin dosyasını (botun veya kullanıcının yüklediği) indir ki mevcut kodu geliştirip düzeltebilsin
+    latest_hist_file_msg_id = None
+    latest_hist_file_snippets = []
+    if not is_new_thread:
+        for hm_rev in reversed(history_msgs[:-1]):
+            atts = hm_rev.get('attachments') or []
+            code_atts = [
+                a for a in atts
+                if str(a.get('filename') or '').lower().endswith(SAFE_UPLOAD_EXTENSIONS)
+                and int(a.get('size') or 0) <= 65 * 1024
+            ]
+            if code_atts:
+                latest_hist_file_msg_id = hm_rev.get('id')
+                try:
+                    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as f_client:
+                        for ca in code_atts[:2]:
+                            cu = ca.get('url') or ca.get('proxy_url')
+                            if not cu:
+                                continue
+                            fr = await f_client.get(cu)
+                            if fr.status_code == 200 and len(fr.content) <= 65 * 1024:
+                                fbody = fr.content.decode('utf-8', errors='replace').strip()
+                                if fbody:
+                                    fname = ca.get('filename', 'dosya.txt')
+                                    latest_hist_file_snippets.append(
+                                        f"[Mevcut Dosya ({fname})]\n```\n{fbody[:45000]}\n```"
+                                    )
+                except Exception as fe:
+                    logging.debug(f"[AI Support] History code file fetch error: {fe}")
+                break
+
     contents = []
     for idx, hm in enumerate(history_msgs):
         m_type = hm.get('type', 0)
@@ -2079,7 +2113,9 @@ async def _build_gemini_contents(
                 for img in starter_images:
                     parts.append({'inlineData': img})
                 msg_texts.extend(starter_texts)
-            elif hm.get('attachments'):
+            if latest_hist_file_msg_id and hm.get('id') == latest_hist_file_msg_id and latest_hist_file_snippets:
+                msg_texts.extend(latest_hist_file_snippets)
+            elif hm.get('attachments') and not (starter_msg and hm.get('id') == starter_msg.get('id')):
                 att_names = [a.get('filename', 'ek') for a in hm.get('attachments', [])]
                 msg_texts.append(f"[Ekli dosyalar: {', '.join(att_names)}]")
             combined_hist = '\n'.join(t for t in msg_texts if t).strip()
