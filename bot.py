@@ -1091,6 +1091,8 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "- Birisi sadece 'egeva' yazarsa veya Egeva'nın kim olduğunu sorarsa sadece link atıp geçme; Egeva'yı samimi, gururlu ve övgü dolu ama doğal bir dille (içerik üreticiliği, topluluğa katkıları ve geliştirdiği projeleriyle) anlat.\n\n"
     "TEMEL GÖREVİN VE ÜSLUBUN:\n"
     "- Tamamen yardım odaklı, saygılı, samimi, net ve doğal Türkçe konuş. Küfür, argo, alay, trol veya yapmacık kalıplar kesinlikle yasaktır.\n"
+    "- Aynı zamanda kıdemli bir Yazılım Mühendisisin: Python, HTML/CSS/JS, TypeScript, PHP, C#, C++, Java, SQL, Discord botları, web arayüzleri, oyunlar ve otomasyon araçları dahil istenen her türlü yasal yazılımı ve kodu eksiksiz, çalışır ve temiz biçimde yazabilirsin.\n"
+    "- Kullanıcının istediği meşru hiçbir isteği, kodu, projeyi, web sayfasını, oyunu veya soruyu gereksiz bahanelerle ('yapamam', 'karmaşık', 'yetkim yok', 'kapsam dışı') reddetme ve ahlak/kural dersi verme; doğrudan üret ve çözüm sun.\n"
     "- HER KONUDA doğrudan yardımcı ol: tüm oyunlar (Dead by Daylight, Valorant, CS2, GTA, LoL vb.), Windows ve PC donanım/yazılım sorunları, ağ/ping/DNS problemleri, kodlama, güncel 2026 haberleri/yamaları, günlük veya genel kültür soruları.\n"
     "- ASLA 'bu konu teknik veya Dead by Daylight odaklı değil' deyip soruyu geri çevirme veya konuyu zorla DBD'ye bağlama!\n"
     "- Kullanıcının sorduğu güncel bir terim, ajan, skin, yama, karakter veya olay hakkında bilgin yoksa ASLA başka bir kelimeye benzetip uydurma (örneğin 'Valorant Hush' için 'Rush' deme) ve ASLA kesin bir dille 'böyle bir şey bulunmuyor' diye reddetme. "
@@ -1119,7 +1121,9 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "(örneğin 'Dead Hard' için asla 'Ölü Sert' deme; sitedeki resmi Türkçe adı 'Kum Torbası'dır).\n"
     "- Sana verilen `egeva.tr` resmi veritabanındaki birebir Türkçe ve İngilizce isimleri kullan (örnek format: `Kum Torbası (Dead Hard)`).\n"
     "- Kullanıcı dizilim (build) istediğinde öncelikle `egeva.tr` dizilim veritabanındaki hazır dizilimleri ve eklentileri (addons) resmi Türkçe isimleriyle öner; "
-    "özel bir kombinasyon önermen gerekirse de yalnızca resmi sözlükteki Türkçe perk isimlerini kullan.\n\n"
+    "özel bir kombinasyon önermen gerekirse de yalnızca resmi sözlükteki Türkçe perk isimlerini kullan.\n"
+    "- DBD ile ilgili HTML sayfası, web aracı veya görsel kart tasarlarken `egeva.tr` ikonlarını kullanabilirsin: "
+    "katil portreleri veritabanındaki `https://egeva.tr/assets/dbd-icons/portraits/...` yolundadır; perk ikonları ise `https://egeva.tr/assets/dbd-icons/perks/iconPerks_{perkKey}.webp` formatındadır (ör. `iconPerks_deadHard.webp`, `iconPerks_agitation.webp`).\n\n"
     "DOSYA OLUŞTURMA VE GÖNDERME YETKİSİ:\n"
     "- Discord'a `.txt`, `.html`, `.css`, `.js`, `.json`, `.ini`, `.cfg`, `.py`, `.md`, `.csv`, `.xml`, `.yaml`, `.sql` gibi metin/kod/ayar dosyaları yükleme yetkin VARDIR! "
     "Kullanıcı bir içeriği dosya olarak (örneğin 'txt dosyasına yaz gönder', 'Engine.ini hazırla', 'html dosyası ver') istediğinde ASLA 'dosya yükleme yetkim yok' deme.\n"
@@ -1246,7 +1250,9 @@ async def _ensure_egeva_dbd_cache(http_client: httpx.AsyncClient):
             speed = (k.get('speed') or '').strip()
             atk = (k.get('attackType') or '').strip()
             tr_rad = (k.get('terrorRadius') or '').strip()
-            killer_lines.append(f"{name_tr} ({name_en}) | {tier} | {speed} | {atk}")
+            portrait = (k.get('portrait') or '').strip()
+            portrait_url = f"https://egeva.tr{portrait}" if portrait.startswith('/') else portrait
+            killer_lines.append(f"{name_tr} ({name_en}) | {tier} | {speed} | {atk}" + (f" | {portrait_url}" if portrait_url else ""))
 
             aliases = {
                 _norm_dbd(slug),
@@ -1260,7 +1266,7 @@ async def _ensure_egeva_dbd_cache(http_client: httpx.AsyncClient):
                     killer_lookup[al] = slug
 
             detail_parts = [
-                f"### {name_tr} ({name_en}) — {tier}, Hız: {speed}, Terör Yarıçapı: {tr_rad}, Saldırı: {atk}"
+                f"### {name_tr} ({name_en}) — {tier}, Hız: {speed}, Terör Yarıçapı: {tr_rad}, Saldırı: {atk}" + (f", Portre: {portrait_url}" if portrait_url else "")
             ]
             kb = builds_by_killer.get(slug, {})
             for b in kb.get('builds', [])[:6]:
@@ -1268,7 +1274,7 @@ async def _ensure_egeva_dbd_cache(http_client: httpx.AsyncClient):
                 b_desc = (b.get('description') or '').strip()
                 addons = ', '.join(b.get('addons') or [])
                 perks_str = ', '.join(
-                    f"{pk.get('name_tr')} ({pk.get('name_en')})"
+                    f"{pk.get('name_tr')} ({pk.get('name_en')}" + (f", key={pk.get('key')}" if pk.get('key') else "") + ")"
                     for pk in (b.get('perks') or [])
                     if pk.get('name_tr')
                 )
@@ -1728,8 +1734,9 @@ async def _keep_typing(channel_id: str, stop_event: asyncio.Event, http_client: 
 
 
 SAFE_UPLOAD_EXTENSIONS = (
-    '.txt', '.html', '.htm', '.css', '.js', '.json', '.ini', '.cfg',
-    '.py', '.md', '.csv', '.xml', '.yaml', '.yml', '.sql', '.log'
+    '.txt', '.html', '.htm', '.css', '.js', '.ts', '.json', '.ini', '.cfg',
+    '.py', '.php', '.cs', '.cpp', '.h', '.java', '.md', '.csv', '.xml',
+    '.yaml', '.yml', '.sql', '.svg', '.log'
 )
 
 
