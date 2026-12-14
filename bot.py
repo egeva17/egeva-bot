@@ -1049,7 +1049,7 @@ quota_notice_cooldown = {}       # user_id -> last_quota_notice_ts
 non_member_notice_cooldown = {}   # user_id -> last_notice_ts
 
 AI_USER_COOLDOWN_SEC = 4.0
-AI_BURST_LIMIT = 8                # 10 dakikada en fazla 8 mesaj
+AI_BURST_LIMIT = 15               # 10 dakikada en fazla 15 mesaj
 AI_BURST_WINDOW_SEC = 600.0
 AI_DAILY_LIMIT = 50
 BOT_QUOTA_URL = os.environ.get('BOT_QUOTA_URL', 'https://egeva.tr/api/bot_quota.php')
