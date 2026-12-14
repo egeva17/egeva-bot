@@ -1119,7 +1119,15 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "(örneğin 'Dead Hard' için asla 'Ölü Sert' deme; sitedeki resmi Türkçe adı 'Kum Torbası'dır).\n"
     "- Sana verilen `egeva.tr` resmi veritabanındaki birebir Türkçe ve İngilizce isimleri kullan (örnek format: `Kum Torbası (Dead Hard)`).\n"
     "- Kullanıcı dizilim (build) istediğinde öncelikle `egeva.tr` dizilim veritabanındaki hazır dizilimleri ve eklentileri (addons) resmi Türkçe isimleriyle öner; "
-    "özel bir kombinasyon önermen gerekirse de yalnızca resmi sözlükteki Türkçe perk isimlerini kullan."
+    "özel bir kombinasyon önermen gerekirse de yalnızca resmi sözlükteki Türkçe perk isimlerini kullan.\n\n"
+    "DOSYA OLUŞTURMA VE GÖNDERME YETKİSİ:\n"
+    "- Discord'a `.txt`, `.html`, `.css`, `.js`, `.json`, `.ini`, `.cfg`, `.py`, `.md`, `.csv`, `.xml`, `.yaml`, `.sql` gibi metin/kod/ayar dosyaları yükleme yetkin VARDIR! "
+    "Kullanıcı bir içeriği dosya olarak (örneğin 'txt dosyasına yaz gönder', 'Engine.ini hazırla', 'html dosyası ver') istediğinde ASLA 'dosya yükleme yetkim yok' deme.\n"
+    "- Dosya göndermek için yanıtının içinde mutlaka şu formatı kullan (bot bunu otomatik olarak gerçek Discord dosya ekine çevirip gönderir):\n"
+    "[[FILE:dosya_adi.uzanti]]\n"
+    "dosyanın tam içeriği\n"
+    "[[/FILE]]\n"
+    "- Dosya bloğunun dışına sadece kısa 1 cümlelik açıklama yaz; aynı kodu hem mesaj metnine hem dosya içine iki kez yazma."
 )
 
 
@@ -1719,6 +1727,39 @@ async def _keep_typing(channel_id: str, stop_event: asyncio.Event, http_client: 
             continue
 
 
+SAFE_UPLOAD_EXTENSIONS = (
+    '.txt', '.html', '.htm', '.css', '.js', '.json', '.ini', '.cfg',
+    '.py', '.md', '.csv', '.xml', '.yaml', '.yml', '.sql', '.log'
+)
+
+
+def _extract_ai_output_files(text: str):
+    """AI yanıtındaki [[FILE:ad.uzanti]]...[[/FILE]] bloklarını güvenli Discord dosya eklerine ayırır."""
+    if not text or '[[FILE:' not in text:
+        return text, []
+
+    files = []
+
+    def _repl(match):
+        raw_name = os.path.basename((match.group(1) or '').strip())
+        safe_name = re.sub(r'[^a-zA-Z0-9._-]', '_', raw_name)
+        if not safe_name or '.' not in safe_name:
+            safe_name = 'dosya.txt'
+        ext = '.' + safe_name.rsplit('.', 1)[-1].lower()
+        if ext not in SAFE_UPLOAD_EXTENSIONS:
+            safe_name = safe_name.rsplit('.', 1)[0] + '.txt'
+        body = (match.group(2) or '').strip('\r\n')
+        raw_bytes = body.encode('utf-8')
+        if body and len(raw_bytes) <= 100 * 1024 and len(files) < 3:
+            files.append((safe_name, raw_bytes))
+        return ''
+
+    cleaned = re.sub(r'\[\[FILE:([^\]]+)\]\](.*?)\[\[/FILE\]\]', _repl, text, flags=re.DOTALL).strip()
+    if not cleaned and files:
+        cleaned = "İstediğin dosya hazır:"
+    return cleaned, files
+
+
 async def _send_chunked_message(
     channel_id: str,
     text: str,
@@ -1726,13 +1767,13 @@ async def _send_chunked_message(
     reply_to_msg_id: str = None
 ):
     headers = {'Authorization': f'Bot {BOT_TOKEN}'}
-    clean_text = (text or '').strip()
-    if not clean_text:
-        return
+    clean_text, attached_files = _extract_ai_output_files((text or '').strip())
+    if not clean_text and not attached_files:
+        return None
 
     chunks = []
     max_len = 1900
-    remaining = clean_text
+    remaining = clean_text or ''
     while len(remaining) > max_len:
         split_at = remaining.rfind('\n', 0, max_len)
         if split_at < max_len // 2:
@@ -1741,12 +1782,14 @@ async def _send_chunked_message(
             split_at = max_len
         chunks.append(remaining[:split_at].rstrip())
         remaining = remaining[split_at:].lstrip()
-    if remaining:
+    if remaining or not chunks:
         chunks.append(remaining)
 
     last_sent_id = None
     for idx, chunk in enumerate(chunks):
-        payload = {'content': chunk}
+        payload = {}
+        if chunk:
+            payload['content'] = chunk
         if idx == 0 and reply_to_msg_id:
             payload['message_reference'] = {
                 'message_id': reply_to_msg_id,
@@ -1754,12 +1797,25 @@ async def _send_chunked_message(
                 'fail_if_not_exists': False
             }
         try:
-            resp = await http_client.post(
-                f"https://discord.com/api/v10/channels/{channel_id}/messages",
-                headers=headers,
-                json=payload,
-                timeout=15.0
-            )
+            if idx == len(chunks) - 1 and attached_files:
+                multipart_files = {
+                    f'files[{f_idx}]': (fname, fbytes, 'text/plain; charset=utf-8')
+                    for f_idx, (fname, fbytes) in enumerate(attached_files)
+                }
+                resp = await http_client.post(
+                    f"https://discord.com/api/v10/channels/{channel_id}/messages",
+                    headers=headers,
+                    data={'payload_json': json.dumps(payload, ensure_ascii=False)},
+                    files=multipart_files,
+                    timeout=20.0
+                )
+            else:
+                resp = await http_client.post(
+                    f"https://discord.com/api/v10/channels/{channel_id}/messages",
+                    headers=headers,
+                    json=payload,
+                    timeout=15.0
+                )
             if resp.status_code not in (200, 201):
                 logging.warning(f"[AI Support] Send message failed ({resp.status_code}): {resp.text[:180]}")
             else:
@@ -2039,6 +2095,56 @@ async def _call_gemini_support(contents: list, extra_system_context: str = '') -
     return ''
 
 
+def _is_only_emoji_or_gif(msg: dict) -> bool:
+    """Mesaj yalnızca emoji(ler)den veya yalnızca GIF'ten (metinsiz) oluşuyorsa True döner."""
+    content = (msg.get('content') or '').strip()
+    attachments = msg.get('attachments') or []
+    embeds = msg.get('embeds') or []
+
+    # Ekli dosya varsa: GIF dışında gerçek görsel veya log/metin dosyası ise destek mesajıdır
+    for att in attachments:
+        fname = str(att.get('filename') or '').lower()
+        ctype = str(att.get('content_type') or '').lower()
+        is_gif_att = (ctype == 'image/gif') or fname.endswith('.gif')
+        if not is_gif_att:
+            return False
+
+    # Özel Discord emojilerini ve bot etiketini temizle
+    no_emoji_txt = re.sub(r'<a?:[a-zA-Z0-9_]+:\d+>', '', content)
+    no_emoji_txt = re.sub(rf'<@!?{APPLICATION_ID}>', '', no_emoji_txt).strip()
+
+    # URL'leri ayır
+    urls = re.findall(r'https?://\S+', no_emoji_txt, re.IGNORECASE)
+    text_without_urls = re.sub(r'https?://\S+', '', no_emoji_txt).strip()
+
+    # Gerçek metin (harf veya rakam) varsa emoji-only / gif-only değildir
+    has_real_text = bool(re.search(r'[a-zA-Z0-9çğıöşüÇĞİÖŞÜ]', text_without_urls))
+    if has_real_text:
+        return False
+
+    # Metin yokken GIF dışı bir URL veya GIF dışı embed görseli varsa işle
+    for u in urls:
+        ul = u.lower().split('?')[0]
+        if not (ul.endswith('.gif') or 'tenor.com/' in ul or 'giphy.com/' in ul):
+            return False
+
+    for emb in embeds:
+        etype = str(emb.get('type') or '').lower()
+        eurl = str(emb.get('url') or '').lower().split('?')[0]
+        t_ct = str((emb.get('thumbnail') or {}).get('content_type') or '').lower()
+        is_gif_emb = (
+            etype == 'gifv'
+            or eurl.endswith('.gif')
+            or t_ct == 'image/gif'
+            or 'tenor.com/' in eurl
+            or 'giphy.com/' in eurl
+        )
+        if not is_gif_emb and (emb.get('image') or emb.get('thumbnail')):
+            return False
+
+    return True
+
+
 async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
     """#🤖・egeva-bot kanalı ve alt başlıklarında YouTube Katıl üyelerine 7/24 AI destek verir."""
     if msg.get('webhook_id'):
@@ -2071,6 +2177,9 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
     content_raw = (msg.get('content') or '').strip()
     attachments = msg.get('attachments') or []
     if not content_raw and not attachments:
+        return
+
+    if _is_only_emoji_or_gif(msg):
         return
 
     member_roles = set(str(r) for r in (msg.get('member') or {}).get('roles', []))
