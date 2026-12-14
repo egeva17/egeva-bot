@@ -1138,7 +1138,13 @@ AI_SUPPORT_SYSTEM_PROMPT = (
     "[[FILE:dosya_adi.uzanti]]\n"
     "dosyanın tam içeriği\n"
     "[[/FILE]]\n"
-    "- Dosya bloğunun dışına sadece kısa 1 cümlelik açıklama yaz; aynı kodu hem mesaj metnine hem dosya içine iki kez yazma."
+    "- Dosya bloğunun dışına sadece kısa 1 cümlelik açıklama yaz; aynı kodu hem mesaj metnine hem dosya içine iki kez yazma.\n\n"
+    "KOD KALİTESİ VE GÖNDERMEDEN ÖNCE KENDİ KENDİNİ TEST ETME KURALI:\n"
+    "- HTML/JS/Oyun/Python kodu yazarken göndermeden önce baştan sona zihninde çalıştırıp doğrula:\n"
+    "  1. Tüm HTML element `id`leri JS'deki `getElementById`/`querySelector` çağrılarıyla birebir eşleşiyor mu?\n"
+    "  2. Canvas oyunlarında `canvas.width` ve `canvas.height` açıkça verilmiş mi, top/oyuncu/rakip başlangıç konumları tuval içinde mi, `requestAnimationFrame` döngüsü başlatılıyor mu?\n"
+    "  3. Skor, çarpışma (duvar vs raket), cooldown ve zamanlayıcılar (`Date.now()` veya `dt`) hatasız çalışıyor mu?\n"
+    "  4. `<script>`, `</body>`, `</html>` ve tüm süslü parantezler `{}` eksiksiz kapatılmış mı? Yarım veya bozuk kodu asla gönderme."
 )
 
 
@@ -1763,22 +1769,55 @@ def _extract_ai_output_files(text: str):
         if ext not in SAFE_UPLOAD_EXTENSIONS:
             safe_name = safe_name.rsplit('.', 1)[0] + '.txt'
         body = (match.group(2) or '').strip('\r\n')
+        body = re.sub(r'\[\[?/FILE\]?\]?\s*$', '', body).strip('\r\n')
         # Gemini dosya içeriğini ```...``` kod bloğu içine aldıysa dış çitleri temizle
         fence_m = re.match(r'^```[a-zA-Z0-9_-]*\r?\n(.*?)\r?\n```\s*$', body, flags=re.DOTALL)
         if fence_m:
             body = fence_m.group(1)
+        body = re.sub(r'\[\[?/FILE\]?\]?\s*$', '', body).strip('\r\n')
         raw_bytes = body.encode('utf-8')
         if body and len(raw_bytes) <= 100 * 1024 and len(files) < 3:
             files.append((safe_name, raw_bytes))
         return ''
 
-    cleaned = re.sub(r'\[\[FILE:([^\]]+)\]\](.*?)\[\[/FILE\]\]', _repl, text, flags=re.DOTALL).strip()
-    # Eğer [[FILE:...]] açılıp [[/FILE]] kapanmadan yanıt bittiyse kalanını da dosya olarak yakala
+    cleaned = re.sub(r'\[\[FILE:([^\]]+)\]\](.*?)\[\[?/FILE\]\]?', _repl, text, flags=re.DOTALL).strip()
+    # Eğer [[FILE:...]] açılıp kapanmadan yanıt bittiyse kalanını da dosya olarak yakala
     if '[[FILE:' in cleaned:
         cleaned = re.sub(r'\[\[FILE:([^\]]+)\]\](.*)$', _repl, cleaned, flags=re.DOTALL).strip()
+    cleaned = re.sub(r'\[\[?/FILE\]?\]?', '', cleaned).strip()
     if not cleaned and files:
         cleaned = "İstediğin dosya hazır:"
     return cleaned, files
+
+
+def _validate_generated_files(files: list) -> list:
+    """Oluşturulan HTML/Python/JSON dosyalarında bariz sözdizimi veya yarım kalma hatası varsa listeler."""
+    errors = []
+    for fname, fbytes in files:
+        low = fname.lower()
+        try:
+            text = fbytes.decode('utf-8', errors='replace')
+        except Exception:
+            continue
+        if low.endswith(('.html', '.htm')):
+            t_low = text.lower()
+            if '</html>' not in t_low or '</body>' not in t_low:
+                errors.append(f"{fname}: HTML kapanış etiketleri eksik (kod yarım kalmış).")
+            open_sc = len(re.findall(r'<script\b', t_low))
+            close_sc = len(re.findall(r'</script>', t_low))
+            if open_sc != close_sc:
+                errors.append(f"{fname}: <script> ve </script> etiket sayıları eşleşmiyor.")
+        elif low.endswith('.py'):
+            try:
+                compile(text, fname, 'exec')
+            except SyntaxError as se:
+                errors.append(f"{fname}: Python SyntaxError satır {se.lineno}: {se.msg}")
+        elif low.endswith('.json'):
+            try:
+                json.loads(text)
+            except Exception as je:
+                errors.append(f"{fname}: Geçersiz JSON: {je}")
+    return errors
 
 
 async def _send_chunked_message(
@@ -2077,7 +2116,7 @@ async def _call_gemini_support(contents: list, extra_system_context: str = '') -
         },
         'contents': contents,
         'generationConfig': {
-            'temperature': 0.45,
+            'temperature': 0.3,
             'maxOutputTokens': 8192
         }
     }
@@ -2339,6 +2378,22 @@ async def handle_ai_support_message(msg: dict, http_client: httpx.AsyncClient):
         web_context = await _build_live_web_context(msg, dbd_context)
         combined_extra = '\n\n'.join(c for c in (web_context, dbd_context) if c)
         answer = await _call_gemini_support(contents, extra_system_context=combined_extra)
+        if answer and '[[FILE:' in answer:
+            _, gen_files = _extract_ai_output_files(answer)
+            val_errors = _validate_generated_files(gen_files)
+            if val_errors:
+                logging.warning(f"[AI Support] Üretilen dosya doğrulama hatası, otomatik düzeltiliyor: {val_errors}")
+                repair_contents = list(contents) + [
+                    {'role': 'model', 'parts': [{'text': answer}]},
+                    {'role': 'user', 'parts': [{'text': (
+                        "Ürettiğin dosyada şu teknik/sözdizimi hataları tespit edildi:\n- "
+                        + "\n- ".join(val_errors)
+                        + "\nLütfen tüm kodu baştan sona kontrol edip çalışır, eksiksiz ve kapanış etiketleri tam olacak şekilde `[[FILE:...]]...[[/FILE]]` formatında yeniden üret."
+                    )}]}
+                ]
+                repaired = await _call_gemini_support(repair_contents, extra_system_context=combined_extra)
+                if repaired:
+                    answer = repaired
     finally:
         stop_typing.set()
         typing_task.cancel()
