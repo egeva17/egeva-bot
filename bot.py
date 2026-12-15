@@ -95,6 +95,49 @@ join_raid_tracker = deque()                 # deque[timestamps]
 last_raid_alert_ts = 0.0
 spam_msg_tracker = defaultdict(deque)       # user_id -> deque[(ts, mid, cid, content)]
 spam_cooldown_tracker = {}                  # user_id -> last_action_ts
+media_channel_tracker = defaultdict(deque)  # user_id -> deque[(ts, mid, cid, sig, item_count)]
+media_spam_flagged_until = {}               # user_id -> ts until extra incoming msgs are auto-deleted
+
+MEDIA_URL_RE = re.compile(
+    r'https?://[^\s<>"]+(?:\.(?:png|jpe?g|webp|gif)(?:\?[^\s<>"]*)?|(?:cdn\.discordapp\.com|media\.discordapp\.net)/attachments/[^\s<>"]+)',
+    re.IGNORECASE,
+)
+GIF_PROVIDER_HOST_RE = re.compile(
+    r'https?://(?:[^/]*\.)?(?:tenor\.com|giphy\.com|klipy\.com|imgur\.com/t/)',
+    re.IGNORECASE,
+)
+
+def _extract_media_fingerprint(msg, content):
+    """Extract (has_media, total_items, normalized_signature) ignoring reaction GIF pickers."""
+    atts = msg.get('attachments') or []
+    sig_items = []
+    for a in atts:
+        fname = str(a.get('filename') or '').strip().lower()
+        size = int(a.get('size') or 0)
+        ctype = str(a.get('content_type') or '').split(';')[0].lower()
+        sig_items.append((fname, size, ctype))
+
+    url_matches = []
+    for u in MEDIA_URL_RE.findall(content or ''):
+        if not GIF_PROVIDER_HOST_RE.search(u):
+            url_matches.append(u.split('?', 1)[0].lower())
+    for emb in (msg.get('embeds') or []):
+        if isinstance(emb, dict):
+            e_type = str(emb.get('type') or '').lower()
+            e_url = str(emb.get('url') or '')
+            if e_type == 'gifv' or (e_url and GIF_PROVIDER_HOST_RE.search(e_url)):
+                continue
+            img_url = (emb.get('image') or {}).get('url') or ''
+            if img_url and not GIF_PROVIDER_HOST_RE.search(img_url):
+                url_matches.append(img_url.split('?', 1)[0].lower())
+
+    if not sig_items and not url_matches:
+        return False, 0, ()
+
+    for u in url_matches:
+        sig_items.append(('url', u, 0))
+    sig_items.sort()
+    return True, len(atts) + len(url_matches), tuple(sig_items)
 
 cached_invites = {}
 cached_vanity = {'uses': 0}
@@ -691,13 +734,98 @@ async def handle_message_security(msg, http_client: httpx.AsyncClient):
     if not uid or uid == OWNER_USER_ID:
         return
 
-    member_roles = set(str(r) for r in msg.get('member', {}).get('roles', []))
-    if member_roles & STAFF_EXEMPT_ROLES:
-        return
-
     mid = str(msg.get('id', ''))
     content = msg.get('content', '') or ''
     headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+    now = time.time()
+
+    # 0. Çoklu Kanal Görsel / MrBeast Virüs Spam Koruması (Yetkililer dahil — yalnızca sunucu sahibi muaf)
+    if now < media_spam_flagged_until.get(uid, 0.0):
+        try:
+            await http_client.delete(f"https://discord.com/api/v10/channels/{cid}/messages/{mid}", headers=headers)
+        except Exception:
+            pass
+        return
+
+    has_media, media_count, media_sig = _extract_media_fingerprint(msg, content)
+    if has_media:
+        mdq = media_channel_tracker[uid]
+        mdq.append((now, mid, cid, media_sig, media_count))
+        while mdq and now - mdq[0][0] > 60.0:
+            mdq.popleft()
+
+        recent_45s = [x for x in mdq if now - x[0] <= 45.0]
+        distinct_channels_45s = {x[2] for x in recent_45s}
+        dup_multi_other_ch = (
+            media_count >= 2
+            and any(x[2] != cid and x[3] == media_sig and x[4] >= 2 for x in mdq)
+        )
+
+        if dup_multi_other_ch or len(distinct_channels_45s) >= 3:
+            if now - spam_cooldown_tracker.get(f"media:{uid}", 0.0) > 20.0:
+                spam_cooldown_tracker[f"media:{uid}"] = now
+                media_spam_flagged_until[uid] = now + 30.0
+
+                to_delete = {}
+                for _, m_id, c_id, _, _ in list(mdq):
+                    to_delete[(c_id, m_id)] = True
+                for _, s_mid, s_cid, _ in list(spam_msg_tracker.get(uid, ())):
+                    to_delete[(s_cid, s_mid)] = True
+
+                mdq.clear()
+                if uid in spam_msg_tracker:
+                    spam_msg_tracker[uid].clear()
+
+                reason_label = (
+                    "2 farklı kanalda aynı çoklu görsel seti (Virüs/Scam şüphesi)"
+                    if dup_multi_other_ch
+                    else f"45 sn içinde {len(distinct_channels_45s)} farklı kanala görsel spamı"
+                )
+                timed_out = await timeout_member(
+                    uid,
+                    7 * 24 * 3600,
+                    "Çoklu kanal görsel spamı / Hesap çalınma şüphesi",
+                    http_client,
+                )
+
+                deleted_count = 0
+                affected_cids = []
+                for dc_id, dm_id in to_delete.keys():
+                    if dc_id not in affected_cids:
+                        affected_cids.append(dc_id)
+                    try:
+                        dr = await http_client.delete(
+                            f"https://discord.com/api/v10/channels/{dc_id}/messages/{dm_id}",
+                            headers=headers,
+                        )
+                        if dr.status_code in (200, 204, 404):
+                            deleted_count += 1
+                    except Exception:
+                        pass
+
+                ch_mentions = ", ".join(f"<#{c}>" for c in affected_cids[:8]) or f"<#{cid}>"
+                timeout_status = "**7 Gün Timeout uygulandı**" if timed_out else "**Timeout atılamadı (yüksek rol yetkisi) — yalnızca mesajlar silindi**"
+                await send_security_alert(
+                    "🚨 Çoklu Kanal Görsel / Hesap Çalınma Spamı Engellendi",
+                    f"<@{uid}> (`{uid}`) birden fazla kanalda art arda görsel paylaşımı yaptığı için durduruldu.",
+                    0xE74C3C,
+                    [
+                        {'name': 'Tetikleme Sebebi', 'value': reason_label, 'inline': False},
+                        {'name': 'İşlem', 'value': f"{timeout_status} • **{deleted_count}** mesaj silindi", 'inline': True},
+                        {'name': 'Kanallar', 'value': ch_mentions, 'inline': True},
+                    ],
+                    http_client,
+                )
+            else:
+                try:
+                    await http_client.delete(f"https://discord.com/api/v10/channels/{cid}/messages/{mid}", headers=headers)
+                except Exception:
+                    pass
+            return
+
+    member_roles = set(str(r) for r in msg.get('member', {}).get('roles', []))
+    if member_roles & STAFF_EXEMPT_ROLES:
+        return
 
     # 1. Davet Linki Yedek Koruması
     for m in INVITE_LINK_RE.finditer(content):
