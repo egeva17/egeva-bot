@@ -3473,8 +3473,8 @@ SUNUCU KURALLARI VE ONAY ŞARTLARI (GERÇEK ÖRNEKLERDEN EĞİTİLDİ):
       - DİKKAT (`WRONG_TAB`): Oyuncu `ENVANTER / AVANTAJLAR` (`INVENTORY / PERKS`) sekmesini veya `ÖZELLEŞTİRMELER` sekmesini attıysa geçersizdir çünkü orada eşya/eklenti sayıları gözükmez!
 
 2. HESAP VE KARAKTER TUTARLILIĞI (`account_and_char_consistent`):
-   - Kan Ağı ve Dizilim görsellerinde sol üstteki **karakter adı** aynı olmalı (örn. ikisi de `RENATO LYRA` veya ikisi de `FENG MİN` veya `THE SPIRIT`).
-   - Sağ üst köşedeki **oyun içi kullanıcı adı**, **Auric Cells (sarı altın)** ve **Iridescent Shards (mor parça)** miktarları tutarlı olmalı. (Kan puanı harcanırsa biraz değişebilir ama farklı hesap/nick kesin ret sebebidir.)
+   - Kan Ağı ve Dizilim görsellerinde sol üstteki **karakter adı** aynı olmalı (örn. ikisi de `RENATO LYRA` veya ikisi de `GÛL` veya `FENG MİN`).
+   - Sağ üst köşedeki **oyun içi kullanıcı adı** aynı olmalı (ve Auric Cells genelde sabit olur). Iridescent Shards (mor parça) ve Kan Puanı oyuncu iki SS arasında maç atıp seviye atladığı veya BP harcadığı için bir miktar artıp azalabilir (`8 333` -> `8 708` gibi farklar tamamen normaldir, ret sebebi değildir); farklı nick/hesap kesin ret sebebidir.
 
 3. HİLE / UNLOCK-ALL / SAVE INJECTOR / MONTAJ TESPİTİ (`cheat_analysis`):
    - **TEMİZ (CLEAN):** Gerçek kasılmış bir P100 hesabında Envanterdeki eklenti/eşya adetleri birbirinden farklı ve doğaldır (örnek geçerli gerçek P100 sayıları: `96, 108, 149, 176, 182, 205, 243, 678, 787` veya `44, 117, 121, 224, 450, 668, 769, 1034`). Kahverengi/sarı eklentiler genelde mor/pembeden daha yüksek sayıda olur.
