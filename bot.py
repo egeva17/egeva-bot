@@ -3447,6 +3447,442 @@ async def xp_flush_loop(http_client: httpx.AsyncClient):
         await asyncio.sleep(60)
 
 
+# =============================================================================
+# --- #p100-kanalı Yapay Zeka (Gemini Vision) Otomatik P100 Doğrulama Sistemi ---
+# =============================================================================
+P100_CHANNEL_ID = '1402736862128242860'
+P100_ROLE_ID = '1402742636070305802'
+P100_MAX_VIDEO_BYTES = 18 * 1024 * 1024
+P100_BUFFER_TTL = 900  # 15 dk içinde parça parça atılan SS'leri birleştirir
+
+p100_user_buffers = {}       # user_id -> {'msgs': [dict, ...], 'ts': float, 'keep_on_partial': bool}
+p100_debounce_tasks = {}     # user_id -> asyncio.Task
+
+P100_VISION_SYSTEM_PROMPT = """Sen Egeva Dead by Daylight Discord sunucusunun (#p100-kanalı) uzman P100 Başvuru ve Anti-Hile denetçisisin.
+Görevin, oyuncunun gönderdiği ekran görüntülerini veya videoyu inceleyip **Prestij 100** rolünü hak edip etmediğini kesin olarak JSON formatında belirlemektir.
+
+SUNUCU KURALLARI VE ONAY ŞARTLARI (GERÇEK ÖRNEKLERDEN EĞİTİLDİ):
+1. ZORUNLU İKİ KANIT (Aynı mesajda, ardışık mesajlarda veya tek videoda gezerken):
+   a) **Kan Ağı (Bloodweb) Ekranı (`has_bloodweb`):**
+      - Üst menüden 3. sekme olan Kan Ağı (ağ sembolü) açık olmalı.
+      - Sol üstte kırmızı/pembe altıgen **100** rozeti + `KAN AĞI SEVİYESİ 50` (veya `BLOODWEB LEVEL 50`) görünmeli, VEYA ortada dev pembe `100` Prestij geçiş ekranı görünmeli.
+      - DİKKAT: Sağda karakter duruyor diye `KARAKTERLER / ÖZELLEŞTİRMELER` (kostüm) ekranı ASLA Kan Ağı sayılmaz!
+   b) **Dizilim / Envanter Ekranı (`has_inventory_counts`):**
+      - Üst menüden 2. sekme olan `DİZİLİM` (`LOADOUT`) açık olmalı.
+      - Alttaki `ENVANTER` kısmında **EKLENTİLER** (`ADD-ONS`), **EŞYALAR** (`ITEMS`) veya **ADAKLAR** (`OFFERINGS`) sekmesi seçili olmalı ve ikonların altında **sayısal adetler** (örneğin `108`, `243`, `678`, `450`, `1034`) net okunabilmeli!
+      - DİKKAT (`WRONG_TAB`): Oyuncu `ENVANTER / AVANTAJLAR` (`INVENTORY / PERKS`) sekmesini veya `ÖZELLEŞTİRMELER` sekmesini attıysa geçersizdir çünkü orada eşya/eklenti sayıları gözükmez!
+
+2. HESAP VE KARAKTER TUTARLILIĞI (`account_and_char_consistent`):
+   - Kan Ağı ve Dizilim görsellerinde sol üstteki **karakter adı** aynı olmalı (örn. ikisi de `RENATO LYRA` veya ikisi de `FENG MİN` veya `THE SPIRIT`).
+   - Sağ üst köşedeki **oyun içi kullanıcı adı**, **Auric Cells (sarı altın)** ve **Iridescent Shards (mor parça)** miktarları tutarlı olmalı. (Kan puanı harcanırsa biraz değişebilir ama farklı hesap/nick kesin ret sebebidir.)
+
+3. HİLE / UNLOCK-ALL / SAVE INJECTOR / MONTAJ TESPİTİ (`cheat_analysis`):
+   - **TEMİZ (CLEAN):** Gerçek kasılmış bir P100 hesabında Envanterdeki eklenti/eşya adetleri birbirinden farklı ve doğaldır (örnek geçerli gerçek P100 sayıları: `96, 108, 149, 176, 182, 205, 243, 678, 787` veya `44, 117, 121, 224, 450, 668, 769, 1034`). Kahverengi/sarı eklentiler genelde mor/pembeden daha yüksek sayıda olur.
+   - **HİLE ŞÜPHELİ (`CHEAT_SUSPECT`) İŞARETLERİ:**
+     1) Envanterdeki eşya/eklenti/adak adetlerinin **tümü veya büyük çoğunluğu aynı/tekdüze sabit sayıdaysa** (örn. hepsi `999`, hepsi `99`, hepsi `50`, hepsi `100`, hepsi `10`, hepsi `5` veya satır satır birebir aynı sayılar) -> KESİN `CHEAT_SUSPECT`!
+     2) Karakter **100 Prestij** görünmesine rağmen envanterde neredeyse **hiç eşya/eklenti yoksa veya hepsi `0-5` arası boş/çok düşükse** (Bloodweb kasmadan hile/save basılmış) -> `CHEAT_SUSPECT`!
+     3) Mantıksız/imkansız sayılar (`99999+`) veya `100` rozeti üstünde Photoshop/Paint font yaması, kutu izi varsa -> `CHEAT_SUSPECT`!
+
+4. KARAR (`verdict` alanı SADECE aşağıdakilerden biri olmalı):
+   - `"APPROVED"`: Yukarıdaki TÜM şartlar tamamsa, hem Kan Ağı (`100`) hem Envanter (`Eklentiler/Eşyalar/Adaklar` adetleriyle) mevcutsa, hesap/karakter tutarlıysa ve sayılar organikse.
+   - `"CHEAT_SUSPECT"`: Eşya adetleri eşit/tekdüze, P100 olup envanter boş/çok düşük veya montaj şüphesi varsa.
+   - `"MISSING_INVENTORY"`: Geçerli P100 Kan Ağı var ama Envanter/Eklentiler ekranı yoksa (veya yanlışlıkla Envanter'de `AVANTAJLAR` sekmesi açılmışsa).
+   - `"MISSING_BLOODWEB"`: Geçerli P100 Dizilim/Envanter ekranı (sayılı eklenti/eşya) var ama `KAN AĞI` ekranı yoksa.
+   - `"INCONSISTENT"`: İki görsel farklı karakterlere veya farklı Steam/DBD hesaplarına aitse.
+   - `"MISSING_BOTH"`: Alakasız görsel, kostüm ekranı, bulanık/okunamayan ekran, internetten alınmış kırpılmış/beyaz arka planlı veya WATERMARK içeren tekil `100` ikonu, veya tam oyun içi arayüz yoksa (ikisi de geçersiz).
+
+SADECE aşağıdaki şemada geçerli JSON döndür:
+{
+  "verdict": "APPROVED | CHEAT_SUSPECT | MISSING_INVENTORY | MISSING_BLOODWEB | INCONSISTENT | MISSING_BOTH",
+  "has_bloodweb": true/false,
+  "has_inventory_counts": true/false,
+  "opened_wrong_inventory_tab": "NONE | PERKS | COSMETICS | OTHER",
+  "is_prestige_100": true/false,
+  "account_and_char_consistent": true/false,
+  "character_name": "Örn: Renato Lyra",
+  "in_game_name": "Örn: Kitten Enjoyer",
+  "item_counts_observed": ["108", "97", "243", "678"],
+  "cheat_risk_detail": "Varsa hile şüphesi detayı yoksa boş",
+  "user_message_tr": "Kullanıcıya söylenecek kısa, samimi ve net Türkçe mesaj (en fazla 1-2 cümle)."
+}"""
+
+
+def _is_pure_gif_or_link_only_p100(msg: dict) -> bool:
+    atts = msg.get('attachments') or []
+    if atts:
+        # Gerçek PNG/JPG/WEBP/Video dosyası varsa GIF değil
+        for a in atts:
+            fn = str(a.get('filename') or '').lower()
+            ct = str(a.get('content_type') or '').lower()
+            if (ct.startswith('image/') and ct != 'image/gif') or ct.startswith('video/') or fn.endswith(('.png', '.jpg', '.jpeg', '.webp', '.mp4', '.webm', '.mov')):
+                return False
+        return True
+    txt = (msg.get('content') or '').strip().lower()
+    if any(dom in txt for dom in ('tenor.com', 'giphy.com', 'klipy.com')) and '.png' not in txt and '.jpg' not in txt:
+        return True
+    return not any(ext in txt for ext in ('.png', '.jpg', '.jpeg', '.webp', '.mp4', '.webm', '.mov'))
+
+
+async def _fetch_p100_media_parts(msgs: list, max_media: int = 5):
+    """Mesaj listelerindeki screenshot ve kısa videoları Gemini Vision için indirir. (parts, media_urls) döner."""
+    parts = []
+    urls = []
+    seen = set()
+
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as dl:
+        for mo in msgs:
+            for att in (mo.get('attachments') or []):
+                if len(parts) >= max_media:
+                    break
+                u = att.get('url') or att.get('proxy_url')
+                pu = att.get('proxy_url') or u
+                if not u or u in seen:
+                    continue
+                seen.add(u)
+                fn = str(att.get('filename') or 'proof').lower()
+                ct = str(att.get('content_type') or '').lower().split(';')[0].strip()
+                size = int(att.get('size') or 0)
+
+                is_video = ct.startswith('video/') or fn.endswith(('.mp4', '.webm', '.mov'))
+                is_img = (ct.startswith('image/') and ct != 'image/gif') or fn.endswith(('.png', '.jpg', '.jpeg', '.webp'))
+
+                if is_video:
+                    if size and size > P100_MAX_VIDEO_BYTES:
+                        continue
+                    try:
+                        r = await dl.get(u)
+                        rct = (r.headers.get('content-type') or ct or 'video/mp4').split(';')[0].strip().lower()
+                        if r.status_code == 200 and len(r.content) <= P100_MAX_VIDEO_BYTES:
+                            mime = rct if rct.startswith('video/') else 'video/mp4'
+                            parts.append({'inlineData': {'mimeType': mime, 'data': base64.b64encode(r.content).decode('ascii')}})
+                            urls.append(u)
+                    except Exception as ve:
+                        logging.warning(f"[P100 AI] Video indirme hatası ({fn}): {ve}")
+                elif is_img:
+                    fetch_url = pu or u
+                    if size and size > AI_MAX_IMAGE_BYTES:
+                        # 8MB üstü dev PNG'ler için Discord proxy yeniden boyutlandırma
+                        sep = '&' if '?' in fetch_url else '?'
+                        fetch_url = f"{fetch_url}{sep}width=1920&height=1080&format=webp"
+                    try:
+                        r = await dl.get(fetch_url)
+                        if r.status_code != 200 or len(r.content) > AI_MAX_IMAGE_BYTES:
+                            sep = '&' if '?' in fetch_url else '?'
+                            r = await dl.get(f"{(pu or u)}{sep}width=1600&height=900&format=webp")
+                        if r.status_code == 200 and len(r.content) <= AI_MAX_IMAGE_BYTES:
+                            rct = (r.headers.get('content-type') or '').split(';')[0].strip().lower()
+                            mime = rct if rct in ('image/png', 'image/jpeg', 'image/webp') else 'image/png'
+                            parts.append({'inlineData': {'mimeType': mime, 'data': base64.b64encode(r.content).decode('ascii')}})
+                            urls.append(u)
+                    except Exception as ie:
+                        logging.warning(f"[P100 AI] Görsel indirme hatası ({fn}): {ie}")
+
+    return parts, urls
+
+
+async def _analyze_p100_with_gemini(media_parts: list, user_note: str = '') -> dict:
+    if not GEMINI_API_KEY or not media_parts:
+        return {}
+
+    req_parts = list(media_parts)
+    prompt_txt = "Gönderilen P100 kanıt görsellerini/videosunu kurallara göre incele ve JSON döndür."
+    if user_note:
+        prompt_txt += f"\nKullanıcının mesaj notu: {user_note[:300]}"
+    req_parts.append({'text': prompt_txt})
+
+    payload = {
+        'systemInstruction': {'parts': [{'text': P100_VISION_SYSTEM_PROMPT}]},
+        'contents': [{'role': 'user', 'parts': req_parts}],
+        'generationConfig': {
+            'temperature': 0.1,
+            'maxOutputTokens': 1024,
+            'responseMimeType': 'application/json'
+        }
+    }
+
+    async with httpx.AsyncClient(timeout=45.0) as ai_client:
+        for model_name in GEMINI_MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            for attempt in range(2):
+                try:
+                    resp = await ai_client.post(url, json=payload)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        cands = data.get('candidates') or []
+                        if cands:
+                            raw_txt = ''.join(
+                                p.get('text', '')
+                                for p in (cands[0].get('content', {}).get('parts') or [])
+                                if p.get('text') and not p.get('thought')
+                            ).strip()
+                            if raw_txt:
+                                clean_json = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw_txt, flags=re.IGNORECASE).strip()
+                                parsed = json.loads(clean_json)
+                                if isinstance(parsed, dict) and parsed.get('verdict'):
+                                    parsed['_model'] = model_name
+                                    return parsed
+                        break
+                    elif resp.status_code in (429, 503):
+                        break
+                    else:
+                        logging.warning(f"[P100 AI] {model_name} HTTP {resp.status_code}: {resp.text[:180]}")
+                        break
+                except Exception as e:
+                    logging.warning(f"[P100 AI] {model_name} attempt {attempt+1} err: {e}")
+                    await asyncio.sleep(0.6)
+
+    return {}
+
+
+async def _process_p100_user_queue(user_id: str, http_client: httpx.AsyncClient):
+    await asyncio.sleep(3.5)
+    buf = p100_user_buffers.get(user_id)
+    if not buf or not buf.get('msgs'):
+        return
+
+    msgs = list(buf['msgs'])
+    latest_msg = msgs[-1]
+    latest_mid = str(latest_msg.get('id', ''))
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+
+    # Kullanıcının güncel rollerini kontrol et (zaten Prestij 100 aldıysa atla)
+    try:
+        m_resp = await http_client.get(
+            f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{user_id}",
+            headers=headers,
+            timeout=10.0
+        )
+        if m_resp.status_code == 200:
+            roles_now = [str(r) for r in (m_resp.json().get('roles') or [])]
+            if P100_ROLE_ID in roles_now:
+                p100_user_buffers.pop(user_id, None)
+                return
+    except Exception:
+        pass
+
+    media_parts, media_urls = await _fetch_p100_media_parts(msgs, max_media=5)
+    if not media_parts:
+        p100_user_buffers.pop(user_id, None)
+        return
+
+    combined_notes = ' | '.join((m.get('content') or '').strip() for m in msgs if (m.get('content') or '').strip())
+    result = await _analyze_p100_with_gemini(media_parts, combined_notes)
+    if not result:
+        logging.warning(f"[P100 AI] Gemini sonuç üretemedi (user={user_id})")
+        return
+
+    verdict = str(result.get('verdict', '')).upper().strip()
+    char_name = str(result.get('character_name') or 'Bilinmiyor').strip()[:60]
+    ign = str(result.get('in_game_name') or 'Bilinmiyor').strip()[:60]
+    counts = result.get('item_counts_observed') or []
+    counts_str = ', '.join(str(x) for x in counts[:14]) if counts else 'Okunamadı'
+    user_msg = str(result.get('user_message_tr') or '').strip()
+    cheat_detail = str(result.get('cheat_risk_detail') or '').strip()
+    wrong_tab = str(result.get('opened_wrong_inventory_tab') or 'NONE').upper()
+    model_used = result.get('_model', 'gemini')
+    jump_url = f"https://discord.com/channels/{GUILD_ID}/{P100_CHANNEL_ID}/{latest_mid}"
+
+    if verdict == 'APPROVED':
+        p100_user_buffers.pop(user_id, None)
+        role_resp = await http_client.put(
+            f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{user_id}/roles/{P100_ROLE_ID}",
+            headers={**headers, 'X-Audit-Log-Reason': f'AI P100 Dogrulamasi ({char_name})'},
+            timeout=10.0
+        )
+        if role_resp.status_code in (200, 204):
+            try:
+                await http_client.put(
+                    f"https://discord.com/api/v10/channels/{P100_CHANNEL_ID}/messages/{latest_mid}/reactions/%E2%9C%85/@me",
+                    headers=headers, timeout=6.0
+                )
+            except Exception:
+                pass
+
+            reply_txt = f"✅ Tebrikler <@{user_id}>! **{char_name}** (`{ign}`) P100 kanıtın doğrulandı, <@&{P100_ROLE_ID}> rolün verildi!"
+            await http_client.post(
+                f"https://discord.com/api/v10/channels/{P100_CHANNEL_ID}/messages",
+                headers=headers,
+                json={
+                    'content': reply_txt,
+                    'message_reference': {'message_id': latest_mid, 'fail_if_not_exists': False},
+                    'allowed_mentions': {'users': [user_id], 'roles': []}
+                },
+                timeout=10.0
+            )
+            log_embed = {
+                'title': '💯 P100 Rolü Otomatik Verildi',
+                'color': 0x22c55e,
+                'description': f"<@{user_id}> kullanıcısına <@&{P100_ROLE_ID}> rolü verildi.",
+                'fields': [
+                    {'name': 'Karakter', 'value': char_name, 'inline': True},
+                    {'name': 'Oyun İçi Nick', 'value': f"`{ign}`", 'inline': True},
+                    {'name': 'Envanter Adetleri', 'value': f"`{counts_str}`", 'inline': False},
+                    {'name': 'Başvuru Linki', 'value': f"[Mesaja Git]({jump_url})", 'inline': True},
+                ],
+                'footer': {'text': f'Egeva AI P100 Denetçisi ({model_used})'},
+                'timestamp': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            }
+            await http_client.post(
+                f"https://discord.com/api/v10/channels/{LOG_CHANNEL_ID}/messages",
+                headers=headers,
+                json={'embeds': [log_embed]},
+                timeout=10.0
+            )
+        else:
+            logging.error(f"[P100 AI] Rol atama başarısız (HTTP {role_resp.status_code}): {role_resp.text[:150]}")
+        return
+
+    if verdict == 'CHEAT_SUSPECT':
+        p100_user_buffers.pop(user_id, None)
+        try:
+            await http_client.put(
+                f"https://discord.com/api/v10/channels/{P100_CHANNEL_ID}/messages/{latest_mid}/reactions/%E2%9A%A0%EF%B8%8F/@me",
+                headers=headers, timeout=6.0
+            )
+        except Exception:
+            pass
+
+        await http_client.post(
+            f"https://discord.com/api/v10/channels/{P100_CHANNEL_ID}/messages",
+            headers=headers,
+            json={
+                'content': f"🔎 <@{user_id}>, P100 başvurun güvenlik ve tutarlılık kontrolü için yetkililere iletildi. İncelendikten sonra buradan dönüş yapılacak.",
+                'message_reference': {'message_id': latest_mid, 'fail_if_not_exists': False},
+                'allowed_mentions': {'users': [user_id]}
+            },
+            timeout=10.0
+        )
+
+        links_txt = '\n'.join(f"• [Kanıt {idx+1}]({u})" for idx, u in enumerate(media_urls[:4])) or '-'
+        sus_embed = {
+            'title': '🚨 Şüpheli P100 Başvurusu (Manuel İnceleme)',
+            'color': 0xf59e0b,
+            'description': f"**Başvuran:** <@{user_id}>\n**Karakter:** {char_name} (`{ign}`)\n**Mesaj:** [Kanalda Gör]({jump_url})",
+            'fields': [
+                {'name': '⚠️ Yapay Zeka Bulgusu', 'value': (cheat_detail or user_msg or 'Hile / tekdüze sayı / montaj şüphesi.')[:900], 'inline': False},
+                {'name': 'Okunan Envanter Sayıları', 'value': f"`{counts_str}`", 'inline': False},
+                {'name': 'Ekler', 'value': links_txt, 'inline': False}
+            ],
+            'footer': {'text': f'Egeva AI Anti-Hile ({model_used})'},
+            'timestamp': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        }
+        if media_urls:
+            sus_embed['image'] = {'url': media_urls[0]}
+
+        review_components = [{
+            'type': 1,
+            'components': [
+                {'type': 2, 'style': 3, 'label': '✅ Onayla & P100 Ver', 'custom_id': f'p100_approve_{user_id}_{P100_CHANNEL_ID}_{latest_mid}'},
+                {'type': 2, 'style': 4, 'label': '❌ Reddet', 'custom_id': f'p100_reject_{user_id}_{P100_CHANNEL_ID}_{latest_mid}'},
+                {'type': 2, 'style': 2, 'label': '🗑️ Reddet & Mesajı Sil', 'custom_id': f'p100_delete_{user_id}_{P100_CHANNEL_ID}_{latest_mid}'}
+            ]
+        }]
+        await http_client.post(
+            f"https://discord.com/api/v10/channels/{LOG_CHANNEL_ID}/messages",
+            headers=headers,
+            json={'embeds': [sus_embed], 'components': review_components},
+            timeout=10.0
+        )
+        return
+
+    # Eksik / Tutarsız / Yanlış Sekme durumları
+    try:
+        await http_client.put(
+            f"https://discord.com/api/v10/channels/{P100_CHANNEL_ID}/messages/{latest_mid}/reactions/%E2%9A%A0%EF%B8%8F/@me",
+            headers=headers, timeout=6.0
+        )
+    except Exception:
+        pass
+
+    if verdict == 'MISSING_INVENTORY':
+        if wrong_tab == 'PERKS':
+            p100_user_buffers.pop(user_id, None)
+            reason_line = (
+                f"⚠️ <@{user_id}>, **Avantajlar (Perks)** sekmesini atmışsın; orada eşya/eklenti sayıları gözükmüyor.\n"
+                "Lütfen **Dizilim > Envanter > Eklentiler** (veya **Eşyalar**) sekmesini eşya adetleri net gözükecek şekilde **Kan Ağı** görselinle birlikte at."
+            )
+        else:
+            reason_line = (
+                f"⚠️ <@{user_id}>, **Kan Ağı (100)** kısmı görünüyor ama **Dizilim > Envanter (Eklentiler veya Eşyalar)** ekranın eksik!\n"
+                "Sadece eksik olan Envanter ekran görüntüsünü *(sağ üst nickin görünecek şekilde)* hemen aşağıya atarsan ikisini birleştirip onaylayabilirim."
+            )
+            # Geçerli Kan Ağı mesajını 15 dk sakla ki ikinci fotoğrafta otomatik tamamlasın
+            p100_user_buffers[user_id] = {'msgs': [msgs[-1]], 'ts': time.time()}
+    elif verdict == 'MISSING_BLOODWEB':
+        reason_line = (
+            f"⚠️ <@{user_id}>, **Envanter/Dizilim** kısmı görünüyor ama **Kan Ağı (`KAN AĞI SEVİYESİ 50` + `100` rozeti)** ekranın eksik!\n"
+            "Sadece Kan Ağı ekran görüntünü hemen aşağıya atarsan ikisini birleştirip rolünü verebilirim."
+        )
+        p100_user_buffers[user_id] = {'msgs': [msgs[-1]], 'ts': time.time()}
+    elif verdict == 'INCONSISTENT':
+        p100_user_buffers.pop(user_id, None)
+        reason_line = f"❌ <@{user_id}>, gönderdiğin görsellerdeki karakter adı veya sağ üstteki hesap/bakiye bilgileri birbiriyle uyuşmuyor. Aynı karaktere ait temiz **Kan Ağı** ve **Envanter** görüntülerini tekrar at."
+    else:
+        p100_user_buffers.pop(user_id, None)
+        if wrong_tab == 'PERKS':
+            reason_line = (
+                f"⚠️ <@{user_id}>, Envanterde **Avantajlar (Perks)** yerine **Eklentiler** veya **Eşyalar** sekmesini açmalısın *(eşya sayıları gözükmeli)* ve **Kan Ağı (100)** ekranını da eklemelisin."
+            )
+        elif wrong_tab == 'COSMETICS':
+            reason_line = f"⚠️ <@{user_id}>, **Özelleştirmeler (Kostüm)** sekmesi yerine hem **Kan Ağı (100)** hem de **Dizilim > Envanter (Eklentiler/Eşyalar)** ekranlarını atman gerekiyor."
+        else:
+            reason_line = user_msg or f"⚠️ <@{user_id}>, <@&{P100_ROLE_ID}> rolü için aynı karaktere ait **1) Kan Ağı (100)** ve **2) Dizilim > Envanter (Eklentiler veya Eşyalar)** ekran görüntülerinin ikisini birden atman gerekiyor."
+
+    await http_client.post(
+        f"https://discord.com/api/v10/channels/{P100_CHANNEL_ID}/messages",
+        headers=headers,
+        json={
+            'content': reason_line[:1900],
+            'message_reference': {'message_id': latest_mid, 'fail_if_not_exists': False},
+            'allowed_mentions': {'users': [user_id], 'roles': []}
+        },
+        timeout=10.0
+    )
+
+
+async def handle_p100_submission(msg: dict, http_client: httpx.AsyncClient):
+    if str(msg.get('channel_id', '')) != P100_CHANNEL_ID:
+        return
+    author = msg.get('author') or {}
+    if author.get('bot') or msg.get('webhook_id'):
+        return
+    user_id = str(author.get('id', ''))
+    if not user_id:
+        return
+
+    # Zaten Prestij 100 rolüne sahip olanların muhabbetine veya paylaşımına müdahale etme
+    member_roles = [str(r) for r in ((msg.get('member') or {}).get('roles') or [])]
+    if P100_ROLE_ID in member_roles:
+        return
+
+    # Sadece gerçek görsel/video içeren mesajları değerlendir (normal sohbete/GIF'lere karışma)
+    if _is_pure_gif_or_link_only_p100(msg):
+        return
+
+    now = time.time()
+    buf = p100_user_buffers.get(user_id)
+    if buf and (now - buf.get('ts', 0)) <= P100_BUFFER_TTL:
+        buf['msgs'].append(msg)
+        buf['msgs'] = buf['msgs'][-4:]
+        buf['ts'] = now
+    else:
+        p100_user_buffers[user_id] = {'msgs': [msg], 'ts': now}
+
+    old_task = p100_debounce_tasks.get(user_id)
+    if old_task and not old_task.done():
+        old_task.cancel()
+
+    async def _runner():
+        try:
+            await _process_p100_user_queue(user_id, http_client)
+        except asyncio.CancelledError:
+            pass
+        except Exception as pe:
+            logging.error(f"[P100 AI] İşlem hatası ({user_id}): {pe}")
+
+    p100_debounce_tasks[user_id] = asyncio.create_task(_runner())
+
+
 # --- Ana Gateway Döngüsü ---
 
 async def gateway_loop():
@@ -3593,6 +4029,7 @@ async def gateway_loop():
                                     cache_message(d)
                                     track_chat_xp(d)
                                     asyncio.create_task(handle_message_security(d, http_client))
+                                    asyncio.create_task(handle_p100_submission(d, http_client))
                                     asyncio.create_task(handle_ai_support_message(d, http_client))
                                     if d.get('attachments'):
                                         asyncio.create_task(precache_attachments(d['id'], d['attachments'], http_client))
