@@ -3259,6 +3259,7 @@ XP_EXCLUDED_CHAT_CHANNELS = {
     LOG_CHANNEL_ID,
     GELEN_GIDEN_CHANNEL_ID,
     '1575908103713595492',  # 🤖・owo
+    '1583109696049651833',  # ⌨️・bot-komutları
     '1573442212270711085',  # 📹・video-onay
     '1574087310935462008',  # bot-ai-deneme
     '1581709394880495739',  # 🤖・egeva-bot (AI destek flood olmasın)
