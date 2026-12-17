@@ -2776,6 +2776,55 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
                     "required": False
                 }
             ]
+        },
+        {
+            "name": "bagla",
+            "description": "Egeva site hesabını tek tıkla Discord hesabına bağlar ve rollerini eşitler.",
+            "dm_permission": False
+        },
+        {
+            "name": "hesabim",
+            "description": "Bağlı Egeva hesabını, DBD saatini, kupalarını ve haftalık oyun puanlarını gösterir.",
+            "dm_permission": False,
+            "options": [
+                {
+                    "name": "kullanici",
+                    "description": "Bilgisine bakılacak üye (boş bırakırsan kendin)",
+                    "type": 6,
+                    "required": False
+                }
+            ]
+        },
+        {
+            "name": "level",
+            "description": "Senin veya seçtiğin üyenin sohbet & ses seviye kartını gösterir.",
+            "dm_permission": False,
+            "options": [
+                {
+                    "name": "kullanici",
+                    "description": "Seviyesine bakılacak üye (boş bırakırsan kendin)",
+                    "type": 6,
+                    "required": False
+                }
+            ]
+        },
+        {
+            "name": "siralama",
+            "description": "Sunucudaki en aktif sohbet ve ses seviye liderlerini gösterir.",
+            "dm_permission": False,
+            "options": [
+                {
+                    "name": "kategori",
+                    "description": "Sıralama türü",
+                    "type": 3,
+                    "required": False,
+                    "choices": [
+                        {"name": "🏆 Genel Seviye (Sohbet + Ses)", "value": "total"},
+                        {"name": "💬 En Çok Sohbet Edenler", "value": "chat"},
+                        {"name": "🔊 En Çok Seste Takılanlar", "value": "voice"}
+                    ]
+                }
+            ]
         }
     ]
     url = f"https://discord.com/api/v10/applications/{APPLICATION_ID}/guilds/{GUILD_ID}/commands"
@@ -3180,6 +3229,224 @@ async def start_web_server():
     logging.info(f"🌐 Health Check Web Server running on port {PORT} for Render!")
     asyncio.create_task(keep_awake_pinger())
 
+# =============================================================================
+# --- Sohbet & Sesli Kanal Seviye / XP Sistemi (Orantılı & Anti-Spam) ---
+# =============================================================================
+LEVELS_API_URL = 'https://egeva.tr/api/levels.php'
+LEVELS_BOT_KEY = 'egv_b0t_pr0xy_9f3a8c72e1d4'
+XP_EXCLUDED_CHAT_CHANNELS = {
+    LOG_CHANNEL_ID,
+    GELEN_GIDEN_CHANNEL_ID,
+    '1575908103713595492',  # 🤖・owo
+    '1573442212270711085',  # 📹・video-onay
+    '1574087310935462008',  # bot-ai-deneme
+    '1581709394880495739',  # 🤖・egeva-bot (AI destek flood olmasın)
+    '1403757222789386381',  # ✨・ses-kanalı-oluştur
+}
+AFK_VOICE_CHANNEL_ID = '1403352465029730365'
+CHAT_XP_COOLDOWN_SEC = 60.0
+
+last_chat_xp_ts = {}
+pending_xp_events = {}       # uid -> {'discordId', 'displayName', 'avatarUrl', 'chatXp', 'messages', 'voiceXp', 'voiceMinutes', 'channelId'}
+voice_member_meta = {}       # uid -> {'channel_id', 'self_mute', 'self_deaf', 'mute', 'deaf', 'is_bot', 'name', 'avatar'}
+_EMOJI_STRIP_RE = re.compile(r'<a?:[a-zA-Z0-9_]+:\d+>|https?://\S+', re.IGNORECASE)
+
+
+def _discord_avatar_from_user(u: dict) -> str:
+    if not isinstance(u, dict):
+        return ''
+    uid = str(u.get('id', '') or '')
+    av = str(u.get('avatar', '') or '')
+    if uid and av:
+        ext = 'gif' if av.startswith('a_') else 'png'
+        return f"https://cdn.discordapp.com/avatars/{uid}/{av}.{ext}?size=256"
+    return ''
+
+
+def _queue_xp_event(uid: str, name: str, avatar: str, chat_xp: int = 0, msgs: int = 0, voice_xp: int = 0, voice_mins: int = 0, channel_id: str = ''):
+    ev = pending_xp_events.get(uid)
+    if not ev:
+        ev = {
+            'discordId': uid,
+            'displayName': name or 'Üye',
+            'avatarUrl': avatar or '',
+            'chatXp': 0,
+            'messages': 0,
+            'voiceXp': 0,
+            'voiceMinutes': 0,
+            'channelId': ''
+        }
+        pending_xp_events[uid] = ev
+    if name:
+        ev['displayName'] = name
+    if avatar:
+        ev['avatarUrl'] = avatar
+    ev['chatXp'] += max(0, int(chat_xp))
+    ev['messages'] += max(0, int(msgs))
+    ev['voiceXp'] += max(0, int(voice_xp))
+    ev['voiceMinutes'] += max(0, int(voice_mins))
+    if channel_id and chat_xp > 0:
+        ev['channelId'] = channel_id
+
+
+def track_chat_xp(d: dict):
+    try:
+        if not isinstance(d, dict):
+            return
+        if str(d.get('guild_id', '')) != GUILD_ID:
+            return
+        if d.get('type', 0) not in (0, 19):
+            return
+        author = d.get('author') or {}
+        if author.get('bot') or author.get('system'):
+            return
+        uid = str(author.get('id', '') or '')
+        if not uid:
+            return
+        cid = str(d.get('channel_id', '') or '')
+        if cid in XP_EXCLUDED_CHAT_CHANNELS:
+            return
+
+        now = time.time()
+        if (now - last_chat_xp_ts.get(uid, 0.0)) < CHAT_XP_COOLDOWN_SEC:
+            return
+
+        raw_content = (d.get('content') or '').strip()
+        if raw_content.startswith(('!', '/', '.', '?', '-')) and len(raw_content) < 25:
+            return
+
+        clean_txt = _EMOJI_STRIP_RE.sub('', raw_content).strip()
+        alnum_count = sum(1 for ch in clean_txt if ch.isalnum())
+        has_att = bool(d.get('attachments'))
+        if alnum_count < 3 and not has_att:
+            return
+
+        if len(clean_txt) >= 120 or (has_att and alnum_count >= 15):
+            xp = 20
+        elif len(clean_txt) >= 30:
+            xp = 15
+        else:
+            xp = 10
+
+        last_chat_xp_ts[uid] = now
+        member = d.get('member') or {}
+        d_name = member.get('nick') or author.get('global_name') or author.get('username') or 'Üye'
+        avatar = _discord_avatar_from_user(author)
+        _queue_xp_event(uid, d_name, avatar, chat_xp=xp, msgs=1, channel_id=cid)
+    except Exception as e:
+        logging.debug(f"[XP Chat] Track error: {e}")
+
+
+def update_voice_member_xp_state(d: dict, member_hint: dict = None):
+    try:
+        uid = str(d.get('user_id', '') or '')
+        if not uid:
+            return
+        cid = d.get('channel_id')
+        if not cid:
+            voice_member_meta.pop(uid, None)
+            return
+
+        m = d.get('member') or member_hint or {}
+        u = m.get('user') or {}
+        is_bot = bool(u.get('bot'))
+        d_name = m.get('nick') or u.get('global_name') or u.get('username') or voice_member_meta.get(uid, {}).get('name', 'Üye')
+        av = _discord_avatar_from_user(u) or voice_member_meta.get(uid, {}).get('avatar', '')
+
+        voice_member_meta[uid] = {
+            'channel_id': str(cid),
+            'self_mute': bool(d.get('self_mute')),
+            'self_deaf': bool(d.get('self_deaf')),
+            'mute': bool(d.get('mute')),
+            'deaf': bool(d.get('deaf')),
+            'is_bot': is_bot,
+            'name': d_name,
+            'avatar': av
+        }
+    except Exception as e:
+        logging.debug(f"[XP Voice] State error: {e}")
+
+
+async def xp_flush_loop(http_client: httpx.AsyncClient):
+    """Her 60 saniyede aktif ses üyelerini değerlendirip Sohbet + Ses XP'lerini kalıcı DB'ye işler."""
+    logging.info("📈 [XP System] Chat + Voice XP loop started...")
+    await asyncio.sleep(20)
+    while True:
+        try:
+            # 1. Aktif ses kanallarındaki gerçek kullanıcıları grupla
+            chan_members = defaultdict(list)
+            for uid, meta in list(voice_member_meta.items()):
+                cid = meta.get('channel_id')
+                if not cid or cid == AFK_VOICE_CHANNEL_ID or cid in trigger_channel_ids:
+                    continue
+                if meta.get('is_bot'):
+                    continue
+                chan_members[cid].append((uid, meta))
+
+            for cid, members in chan_members.items():
+                # Tek başına 24/7 ses kasmayı engellemek için odada en az 2 gerçek üye olmalı
+                if len(members) < 2:
+                    continue
+                for uid, meta in members:
+                    if meta.get('self_deaf') or meta.get('deaf'):
+                        continue  # Kulaklık tamamen kapalıysa XP yok
+                    xp = 7 if (meta.get('self_mute') or meta.get('mute')) else 14
+                    _queue_xp_event(
+                        uid,
+                        meta.get('name', 'Üye'),
+                        meta.get('avatar', ''),
+                        voice_xp=xp,
+                        voice_mins=1
+                    )
+
+            # 2. Biriken olayları egeva.tr/api/levels.php'ye toplu gönder
+            if pending_xp_events:
+                batch = list(pending_xp_events.values())
+                pending_xp_events.clear()
+                r = await http_client.post(
+                    LEVELS_API_URL,
+                    headers={'X-Bot-Proxy-Key': LEVELS_BOT_KEY, 'Content-Type': 'application/json'},
+                    json={'action': 'award_batch', 'events': batch},
+                    timeout=15.0
+                )
+                if r.status_code == 200:
+                    res_data = r.json()
+                    for lu in res_data.get('levelUps', []):
+                        try:
+                            target_cid = lu.get('channelId') or ''
+                            new_lvl = lu.get('newLevel', 1)
+                            unlocked_role = lu.get('unlockedRoleId')
+                            uid_str = lu.get('discordId')
+                            # Sohbette level atladığında veya seste yeni rütbe açıldığında zarif kutlama gönder
+                            if target_cid and target_cid not in XP_EXCLUDED_CHAT_CHANNELS:
+                                msg_txt = f"📈 <@{uid_str}> **Seviye {new_lvl}** oldu!"
+                                if unlocked_role:
+                                    msg_txt += f" Yeni Rütbe: <@&{unlocked_role}>"
+                                await http_client.post(
+                                    f"https://discord.com/api/v10/channels/{target_cid}/messages",
+                                    headers={'Authorization': f'Bot {BOT_TOKEN}'},
+                                    json={'content': msg_txt, 'allowed_mentions': {'users': [uid_str]}},
+                                    timeout=8.0
+                                )
+                            elif unlocked_role:
+                                # Seste önemli rütbe açıldıysa #sohbet'te haber ver
+                                msg_txt = f"🔊✨ <@{uid_str}> sesli kanallardaki aktifliğiyle **Seviye {new_lvl}** oldu ve <@&{unlocked_role}> rütbesine yükseldi!"
+                                await http_client.post(
+                                    f"https://discord.com/api/v10/channels/1402736225017790515/messages",
+                                    headers={'Authorization': f'Bot {BOT_TOKEN}'},
+                                    json={'content': msg_txt, 'allowed_mentions': {'users': [uid_str]}},
+                                    timeout=8.0
+                                )
+                        except Exception as lu_err:
+                            logging.debug(f"[XP Announce] Error: {lu_err}")
+                else:
+                    logging.warning(f"[XP System] Flush HTTP {r.status_code}: {r.text[:120]}")
+        except Exception as e:
+            logging.error(f"[XP System] Loop error: {e}")
+
+        await asyncio.sleep(60)
+
+
 # --- Ana Gateway Döngüsü ---
 
 async def gateway_loop():
@@ -3203,6 +3470,7 @@ async def gateway_loop():
 
         # YouTube egeva.tr senkronizasyon pinger (KESİNLİKLE doğrudan mesaj atmaz)
         asyncio.create_task(youtube_sync_pinger(http_client))
+        asyncio.create_task(xp_flush_loop(http_client))
 
         current_intents = FULL_INTENTS
         backoff = 2
@@ -3273,8 +3541,11 @@ async def gateway_loop():
                                     logging.info(f"✅ Gateway READY as {d.get('user', {}).get('username')} (ID: {d.get('user', {}).get('id')})")
                                     asyncio.create_task(catchup_missed_joins(http_client))
                                 elif t == 'GUILD_CREATE':
+                                    members_by_id = {str(m.get('user', {}).get('id', '')): m for m in d.get('members', []) if m.get('user')}
+                                    voice_member_meta.clear()
                                     for vs in d.get('voice_states', []):
                                         voice_states[vs['user_id']] = vs['channel_id']
+                                        update_voice_member_xp_state(vs, members_by_id.get(str(vs.get('user_id', ''))))
                                     for ch in d.get('channels', []):
                                         cname = ch.get('name', '')
                                         cid_str = str(ch.get('id', ''))
@@ -3311,6 +3582,7 @@ async def gateway_loop():
                                     uid, new_cid = d.get('user_id'), d.get('channel_id')
                                     old_cid = voice_states.get(uid)
                                     voice_states[uid] = new_cid
+                                    update_voice_member_xp_state(d)
                                     if new_cid in trigger_channel_ids:
                                         asyncio.create_task(create_temp_voice(uid, d.get('member', {}), http_client))
                                     if old_cid and old_cid != new_cid:
@@ -3319,6 +3591,7 @@ async def gateway_loop():
                                             asyncio.create_task(check_and_delete_empty_channel(old_cid, http_client))
                                 elif t == 'MESSAGE_CREATE':
                                     cache_message(d)
+                                    track_chat_xp(d)
                                     asyncio.create_task(handle_message_security(d, http_client))
                                     asyncio.create_task(handle_ai_support_message(d, http_client))
                                     if d.get('attachments'):
