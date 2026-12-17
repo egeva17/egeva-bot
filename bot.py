@@ -2611,6 +2611,27 @@ async def youtube_sync_pinger(http_client: httpx.AsyncClient):
             logging.debug(f"[YouTube] Checker ping error: {e}")
         await asyncio.sleep(120)
 
+
+async def shrine_autopost_pinger(http_client: httpx.AsyncClient):
+    """Her Salı 18:00 TSİ'de Sırlar Mabedi yenilendiğinde görsel kartı otomatik #sırlar-mabedi kanalına yollar."""
+    logging.info("[Shrine] Weekly Shrine autopost watcher started...")
+    await asyncio.sleep(35)
+    while True:
+        try:
+            r = await http_client.post(
+                "https://egeva.tr/api/shrine_autopost.php",
+                headers={"X-Bot-Proxy-Key": LEVELS_BOT_KEY, "Content-Type": "application/json"},
+                json={},
+                timeout=25.0
+            )
+            if r.status_code == 200:
+                res_j = r.json()
+                if res_j.get('status') == 'posted':
+                    logging.info(f"🔮 [Shrine] Yeni Sırlar Mabedi kanala atıldı! (week={res_j.get('weekKey')})")
+        except Exception as e:
+            logging.debug(f"[Shrine] Autopost ping error: {e}")
+        await asyncio.sleep(180)
+
 # =============================================================================
 # --- Moderasyon ve Slash Komutları (/ban, /kick, IP Ban) ---
 # =============================================================================
@@ -3906,6 +3927,7 @@ async def gateway_loop():
 
         # YouTube egeva.tr senkronizasyon pinger (KESİNLİKLE doğrudan mesaj atmaz)
         asyncio.create_task(youtube_sync_pinger(http_client))
+        asyncio.create_task(shrine_autopost_pinger(http_client))
         asyncio.create_task(xp_flush_loop(http_client))
 
         current_intents = FULL_INTENTS
