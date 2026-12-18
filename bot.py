@@ -2632,6 +2632,27 @@ async def shrine_autopost_pinger(http_client: httpx.AsyncClient):
             logging.debug(f"[Shrine] Autopost ping error: {e}")
         await asyncio.sleep(180)
 
+
+async def shrine_autopost_pinger(http_client: httpx.AsyncClient):
+    """Her SalÄ± 18:00 TSÄ°'de SÄ±rlar Mabedi yenilendiÄŸinde gÃ¶rsel kartÄ± otomatik #sÄ±rlar-mabedi kanalÄ±na yollar."""
+    logging.info("[Shrine] Weekly Shrine autopost watcher started...")
+    await asyncio.sleep(35)
+    while True:
+        try:
+            r = await http_client.post(
+                "https://egeva.tr/api/shrine_autopost.php",
+                headers={"X-Bot-Proxy-Key": LEVELS_BOT_KEY, "Content-Type": "application/json"},
+                json={},
+                timeout=25.0
+            )
+            if r.status_code == 200:
+                res_j = r.json()
+                if res_j.get('status') == 'posted':
+                    logging.info(f"ğŸ”® [Shrine] Yeni SÄ±rlar Mabedi kanala atÄ±ldÄ±! (week={res_j.get('weekKey')})")
+        except Exception as e:
+            logging.debug(f"[Shrine] Autopost ping error: {e}")
+        await asyncio.sleep(180)
+
 # =============================================================================
 # --- Moderasyon ve Slash Komutları (/ban, /kick, IP Ban) ---
 # =============================================================================
@@ -2800,17 +2821,17 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
         },
         {
             "name": "bagla",
-            "description": "Egeva site hesabını tek tıkla Discord hesabına bağlar ve rollerini eşitler.",
+            "description": "Egeva site hesabÄ±nÄ± tek tÄ±kla Discord hesabÄ±na baÄŸlar ve rollerini eÅŸitler.",
             "dm_permission": False
         },
         {
             "name": "hesabim",
-            "description": "Bağlı Egeva hesabını, DBD saatini, kupalarını ve haftalık oyun puanlarını gösterir.",
+            "description": "BaÄŸlÄ± Egeva hesabÄ±nÄ±, DBD saatini, kupalarÄ±nÄ± ve haftalÄ±k oyun puanlarÄ±nÄ± gÃ¶sterir.",
             "dm_permission": False,
             "options": [
                 {
                     "name": "kullanici",
-                    "description": "Bilgisine bakılacak üye (boş bırakırsan kendin)",
+                    "description": "Bilgisine bakÄ±lacak Ã¼ye (boÅŸ bÄ±rakÄ±rsan kendin)",
                     "type": 6,
                     "required": False
                 }
@@ -2818,12 +2839,12 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
         },
         {
             "name": "level",
-            "description": "Senin veya seçtiğin üyenin sohbet & ses seviye kartını gösterir.",
+            "description": "Senin veya seÃ§tiÄŸin Ã¼yenin sohbet & ses seviye kartÄ±nÄ± gÃ¶sterir.",
             "dm_permission": False,
             "options": [
                 {
                     "name": "kullanici",
-                    "description": "Seviyesine bakılacak üye (boş bırakırsan kendin)",
+                    "description": "Seviyesine bakÄ±lacak Ã¼ye (boÅŸ bÄ±rakÄ±rsan kendin)",
                     "type": 6,
                     "required": False
                 }
@@ -2831,18 +2852,18 @@ async def sync_slash_commands(http_client: httpx.AsyncClient):
         },
         {
             "name": "siralama",
-            "description": "Sunucudaki en aktif sohbet ve ses seviye liderlerini gösterir.",
+            "description": "Sunucudaki en aktif sohbet ve ses seviye liderlerini gÃ¶sterir.",
             "dm_permission": False,
             "options": [
                 {
                     "name": "kategori",
-                    "description": "Sıralama türü",
+                    "description": "SÄ±ralama tÃ¼rÃ¼",
                     "type": 3,
                     "required": False,
                     "choices": [
-                        {"name": "🏆 Genel Seviye (Sohbet + Ses)", "value": "total"},
-                        {"name": "💬 En Çok Sohbet Edenler", "value": "chat"},
-                        {"name": "🔊 En Çok Seste Takılanlar", "value": "voice"}
+                        {"name": "ğŸ† Genel Seviye (Sohbet + Ses)", "value": "total"},
+                        {"name": "ğŸ’¬ En Ã‡ok Sohbet Edenler", "value": "chat"},
+                        {"name": "ğŸ”Š En Ã‡ok Seste TakÄ±lanlar", "value": "voice"}
                     ]
                 }
             ]
