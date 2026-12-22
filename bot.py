@@ -3512,24 +3512,25 @@ SUNUCU KURALLARI VE ONAY ŞARTLARI (GERÇEK ÖRNEKLERDEN EĞİTİLDİ):
       - DİKKAT: Sağda karakter duruyor diye `KARAKTERLER / ÖZELLEŞTİRMELER` (kostüm) ekranı ASLA Kan Ağı sayılmaz!
    b) **Dizilim / Envanter Ekranı (`has_inventory_counts`):**
       - Üst menüden 2. sekme olan `DİZİLİM` (`LOADOUT`) açık olmalı.
-      - Alttaki `ENVANTER` kısmında **EKLENTİLER** (`ADD-ONS`), **EŞYALAR** (`ITEMS`) veya **ADAKLAR** (`OFFERINGS`) sekmesi seçili olmalı ve ikonların altında **sayısal adetler** (örneğin `108`, `243`, `678`, `450`, `1034`) net okunabilmeli!
-      - DİKKAT (`WRONG_TAB`): Oyuncu `ENVANTER / AVANTAJLAR` (`INVENTORY / PERKS`) sekmesini veya `ÖZELLEŞTİRMELER` sekmesini attıysa geçersizdir çünkü orada eşya/eklenti sayıları gözükmez!
+      - Alttaki `ENVANTER` kısmında **EKLENTİLER** (`ADD-ONS`), **EŞYALAR** (`ITEMS`) veya **ADAKLAR** (`OFFERINGS`) sekmesi seçili olup ikonların altında **sayısal adetler** okunabiliyorsa GEÇERLİDİR.
+      - **ÖNEMLİ KOLAYLIK (Üst Dizilim Slotları Yeterli!):** Kullanıcı altta yanlışlıkla `AVANTAJLAR` (`PERKS`) sekmesini açık bırakmış olsa bile, üstteki **`EŞYA / GÜÇ`, `EKLENTİLER` ve `ADAK`** kutularında **en az 3-4 adet sayısal değer** net okunuyorsa (örneğin `136`, `65`, `399`, `609` gibi) **BU DA TAMAMEN GEÇERLİDİR** (`has_inventory_counts: true`, `opened_wrong_inventory_tab: "NONE"`). Tekrar envanter SS'i isteme!
+      - DİKKAT (`WRONG_TAB`): Sadece **hem** alt envanterde sayı yoksa **hem de** üstteki Eşya/Eklenti/Adak slotları boşsa/sayılar okunmuyorsa `MISSING_INVENTORY` (`PERKS`) veya `COSMETICS` döndür!
 
 2. HESAP VE KARAKTER TUTARLILIĞI (`account_and_char_consistent`):
    - Kan Ağı ve Dizilim görsellerinde sol üstteki **karakter adı** aynı olmalı (örn. ikisi de `RENATO LYRA` veya ikisi de `GÛL` veya `FENG MİN`).
    - Sağ üst köşedeki **oyun içi kullanıcı adı** aynı olmalı (ve Auric Cells genelde sabit olur). Iridescent Shards (mor parça) ve Kan Puanı oyuncu iki SS arasında maç atıp seviye atladığı veya BP harcadığı için bir miktar artıp azalabilir (`8 333` -> `8 708` gibi farklar tamamen normaldir, ret sebebi değildir); farklı nick/hesap kesin ret sebebidir.
 
 3. HİLE / UNLOCK-ALL / SAVE INJECTOR / MONTAJ TESPİTİ (`cheat_analysis`):
-   - **TEMİZ (CLEAN):** Gerçek kasılmış bir P100 hesabında Envanterdeki eklenti/eşya adetleri birbirinden farklı ve doğaldır (örnek geçerli gerçek P100 sayıları: `96, 108, 149, 176, 182, 205, 243, 678, 787` veya `44, 117, 121, 224, 450, 668, 769, 1034`). Kahverengi/sarı eklentiler genelde mor/pembeden daha yüksek sayıda olur.
+   - **TEMİZ (CLEAN):** Gerçek kasılmış bir P100 hesabında Envanterdeki **veya** üstteki `EŞYA / EKLENTİLER / ADAK` slotlarındaki adetler birbirinden farklı ve doğaldır (örnek geçerli gerçek P100 sayıları: `136, 65, 399, 609` veya `96, 108, 149, 176, 182, 205, 243, 678, 787` veya `44, 117, 121, 224, 450, 668, 769, 1034`). Kahverengi/sarı eklentiler genelde mor/pembeden daha yüksek sayıda olur.
    - **HİLE ŞÜPHELİ (`CHEAT_SUSPECT`) İŞARETLERİ:**
      1) Envanterdeki eşya/eklenti/adak adetlerinin **tümü veya büyük çoğunluğu aynı/tekdüze sabit sayıdaysa** (örn. hepsi `999`, hepsi `99`, hepsi `50`, hepsi `100`, hepsi `10`, hepsi `5` veya satır satır birebir aynı sayılar) -> KESİN `CHEAT_SUSPECT`!
      2) Karakter **100 Prestij** görünmesine rağmen envanterde neredeyse **hiç eşya/eklenti yoksa veya hepsi `0-5` arası boş/çok düşükse** (Bloodweb kasmadan hile/save basılmış) -> `CHEAT_SUSPECT`!
      3) Mantıksız/imkansız sayılar (`99999+`) veya `100` rozeti üstünde Photoshop/Paint font yaması, kutu izi varsa -> `CHEAT_SUSPECT`!
 
 4. KARAR (`verdict` alanı SADECE aşağıdakilerden biri olmalı):
-   - `"APPROVED"`: Yukarıdaki TÜM şartlar tamamsa, hem Kan Ağı (`100`) hem Envanter (`Eklentiler/Eşyalar/Adaklar` adetleriyle) mevcutsa, hesap/karakter tutarlıysa ve sayılar organikse.
-   - `"CHEAT_SUSPECT"`: Eşya adetleri eşit/tekdüze, P100 olup envanter boş/çok düşük veya montaj şüphesi varsa.
-   - `"MISSING_INVENTORY"`: Geçerli P100 Kan Ağı var ama Envanter/Eklentiler ekranı yoksa (veya yanlışlıkla Envanter'de `AVANTAJLAR` sekmesi açılmışsa).
+   - `"APPROVED"`: Kan Ağı (`100`) mevcutsa, **Envanterde VEYA üstteki Eşya/Eklenti/Adak slotlarında** organik/birbirinden farklı sayılar net okunuyorsa, hesap ve karakter tutarlıysa (altta `AVANTAJLAR` açık olsa bile üstteki 3-4 slot sayısı farklıysa ONAYLA!).
+   - `"CHEAT_SUSPECT"`: Eşya adetleri eşit/tekdüze, P100 olup envanter/slot adetleri boş/çok düşük veya montaj şüphesi varsa.
+   - `"MISSING_INVENTORY"`: Geçerli P100 Kan Ağı var ama **hem** Envanter/Eklentiler **hem de** üstteki Eşya/Eklenti/Adak sayıları yoksa.
    - `"MISSING_BLOODWEB"`: Geçerli P100 Dizilim/Envanter ekranı (sayılı eklenti/eşya) var ama `KAN AĞI` ekranı yoksa.
    - `"INCONSISTENT"`: İki görsel farklı karakterlere veya farklı Steam/DBD hesaplarına aitse.
    - `"MISSING_BOTH"`: Alakasız görsel, kostüm ekranı, bulanık/okunamayan ekran, internetten alınmış kırpılmış/beyaz arka planlı veya WATERMARK içeren tekil `100` ikonu, veya tam oyun içi arayüz yoksa (ikisi de geçersiz).
@@ -3770,7 +3771,7 @@ async def _process_p100_user_queue(user_id: str, http_client: httpx.AsyncClient)
             except Exception:
                 pass
 
-            reply_txt = f"✅ Tebrikler <@{user_id}>! **{char_name}** (`{ign}`) P100 kanıtın doğrulandı, <@&{P100_ROLE_ID}> rolün verildi!"
+            reply_txt = f"✅ Tebrikler <@{user_id}>! **{char_name}** (`{ign}`) P100 kanıtın doğrulandı, **Prestij 100** rolün verildi!"
             await http_client.post(
                 f"https://discord.com/api/v10/channels/{P100_CHANNEL_ID}/messages",
                 headers=headers,
@@ -3784,7 +3785,7 @@ async def _process_p100_user_queue(user_id: str, http_client: httpx.AsyncClient)
             log_embed = {
                 'title': '💯 P100 Rolü Otomatik Verildi',
                 'color': 0x22c55e,
-                'description': f"<@{user_id}> kullanıcısına <@&{P100_ROLE_ID}> rolü verildi.",
+                'description': f"<@{user_id}> kullanıcısına **Prestij 100** rolü verildi.",
                 'fields': [
                     {'name': 'Karakter', 'value': char_name, 'inline': True},
                     {'name': 'Oyun İçi Nick', 'value': f"`{ign}`", 'inline': True},
@@ -3898,7 +3899,7 @@ async def _process_p100_user_queue(user_id: str, http_client: httpx.AsyncClient)
         elif wrong_tab == 'COSMETICS':
             reason_line = f"⚠️ <@{user_id}>, **Özelleştirmeler (Kostüm)** sekmesi yerine hem **Kan Ağı (100)** hem de **Dizilim > Envanter (Eklentiler/Eşyalar)** ekranlarını atman gerekiyor."
         else:
-            reason_line = user_msg or f"⚠️ <@{user_id}>, <@&{P100_ROLE_ID}> rolü için aynı karaktere ait **1) Kan Ağı (100)** ve **2) Dizilim > Envanter (Eklentiler veya Eşyalar)** ekran görüntülerinin ikisini birden atman gerekiyor."
+            reason_line = user_msg or f"⚠️ <@{user_id}>, **Prestij 100** rolü için aynı karaktere ait **1) Kan Ağı (100)** ve **2) Dizilim > Envanter (Eklentiler veya Eşyalar)** ekran görüntülerinin ikisini birden atman gerekiyor."
 
     await http_client.post(
         f"https://discord.com/api/v10/channels/{P100_CHANNEL_ID}/messages",
