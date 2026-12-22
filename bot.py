@@ -3603,18 +3603,18 @@ async def _fetch_p100_media_parts(msgs: list, max_media: int = 5):
                         logging.warning(f"[P100 AI] Video indirme hatası ({fn}): {ve}")
                 elif is_img:
                     fetch_url = pu or u
-                    if size and size > AI_MAX_IMAGE_BYTES:
-                        # 8MB üstü dev PNG'ler için Discord proxy yeniden boyutlandırma
+                    if size and size > 750 * 1024:
+                        # 750KB üstü PNG/JPG görselleri Discord proxy üzerinden keskin WebP'ye küçült (toplam payload şişmesin)
                         sep = '&' if '?' in fetch_url else '?'
-                        fetch_url = f"{fetch_url}{sep}width=1920&height=1080&format=webp"
+                        fetch_url = f"{fetch_url}{sep}width=1600&height=900&format=webp"
                     try:
                         r = await dl.get(fetch_url)
-                        if r.status_code != 200 or len(r.content) > AI_MAX_IMAGE_BYTES:
-                            sep = '&' if '?' in fetch_url else '?'
-                            r = await dl.get(f"{(pu or u)}{sep}width=1600&height=900&format=webp")
+                        if r.status_code != 200 or len(r.content) > 2 * 1024 * 1024:
+                            sep = '&' if '?' in (pu or u) else '?'
+                            r = await dl.get(f"{(pu or u)}{sep}width=1280&height=720&format=webp")
                         if r.status_code == 200 and len(r.content) <= AI_MAX_IMAGE_BYTES:
                             rct = (r.headers.get('content-type') or '').split(';')[0].strip().lower()
-                            mime = rct if rct in ('image/png', 'image/jpeg', 'image/webp') else 'image/png'
+                            mime = rct if rct in ('image/png', 'image/jpeg', 'image/webp') else 'image/webp'
                             parts.append({'inlineData': {'mimeType': mime, 'data': base64.b64encode(r.content).decode('ascii')}})
                             urls.append(u)
                     except Exception as ie:
@@ -3712,6 +3712,35 @@ async def _process_p100_user_queue(user_id: str, http_client: httpx.AsyncClient)
     result = await _analyze_p100_with_gemini(media_parts, combined_notes)
     if not result:
         logging.warning(f"[P100 AI] Gemini sonuç üretemedi (user={user_id})")
+        jump_url = f"https://discord.com/channels/{GUILD_ID}/{P100_CHANNEL_ID}/{latest_mid}"
+        try:
+            await http_client.put(
+                f"https://discord.com/api/v10/channels/{P100_CHANNEL_ID}/messages/{latest_mid}/reactions/%E2%8F%B3/@me",
+                headers=headers, timeout=6.0
+            )
+            await http_client.post(
+                f"https://discord.com/api/v10/channels/{LOG_CHANNEL_ID}/messages",
+                headers=headers,
+                json={
+                    'embeds': [{
+                        'title': '⚠️ P100 AI Yanıt Veremedi (Manuel Kontrol)',
+                        'color': 0xf59e0b,
+                        'description': f"<@{user_id}> kullanıcısının P100 başvurusu analiz edilirken AI zaman aşımına/kotaya takıldı.\n**Mesaj:** [Kanalda Gör]({jump_url})",
+                        'timestamp': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                    }],
+                    'components': [{
+                        'type': 1,
+                        'components': [
+                            {'type': 2, 'style': 3, 'label': '✅ Onayla & P100 Ver', 'custom_id': f'p100_approve_{user_id}_{P100_CHANNEL_ID}_{latest_mid}'},
+                            {'type': 2, 'style': 4, 'label': '❌ Reddet', 'custom_id': f'p100_reject_{user_id}_{P100_CHANNEL_ID}_{latest_mid}'},
+                            {'type': 2, 'style': 2, 'label': '🗑️ Reddet & Mesajı Sil', 'custom_id': f'p100_delete_{user_id}_{P100_CHANNEL_ID}_{latest_mid}'}
+                        ]
+                    }]
+                },
+                timeout=10.0
+            )
+        except Exception as log_e:
+            logging.warning(f"[P100 AI] Hata logu gönderilemedi: {log_e}")
         return
 
     verdict = str(result.get('verdict', '')).upper().strip()
