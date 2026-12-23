@@ -522,11 +522,8 @@ async def ensure_modva_role(http_client: httpx.AsyncClient):
     mod_role = next((role for role in roles if role.get('name') == MODERATOR_ROLE_NAME), None)
     if mod_role:
         role_id = str(mod_role['id'])
-        role_resp = await http_client.patch(
-            f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles/{role_id}",
-            headers=headers,
-            json=role_payload
-        )
+        STAFF_EXEMPT_ROLES.add(role_id)
+        return role_id, "Mevcut ModVa rolü korundu (izinlere dokunulmadı)"
     else:
         role_resp = await http_client.post(
             f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles",
@@ -658,6 +655,20 @@ async def check_anti_nuke(event_type, data, http_client: httpx.AsyncClient):
     if not actor_id or actor_id in (OWNER_USER_ID, APPLICATION_ID):
         return
 
+    # ModVa yetkilileri için (örn. pacali): sadece arka arkaya BAN veya arka arkaya KANAL SİLME olursa müdahale et
+    is_modva_actor = False
+    try:
+        m_chk = await http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{actor_id}", headers=headers, timeout=6.0)
+        if m_chk.status_code == 200:
+            actor_roles = {str(rid) for rid in (m_chk.json().get('roles') or [])}
+            if actor_roles & STAFF_EXEMPT_ROLES or '1579163935318212849' in actor_roles or actor_id == '474659327647547393':
+                is_modva_actor = True
+    except Exception:
+        pass
+
+    if is_modva_actor and event_type not in ('GUILD_BAN_ADD', 'CHANNEL_DELETE'):
+        return
+
     # Webhook oluşturulursa izinsiz webhookları temizle (Streamcord hariç)
     if event_type == 'WEBHOOKS_UPDATE' and actor_id not in ('375805687529209857',):
         ch_id = data.get('channel_id')
@@ -680,7 +691,14 @@ async def check_anti_nuke(event_type, data, http_client: httpx.AsyncClient):
     while dq and now - dq[0][0] > 15.0:
         dq.popleft()
 
-    if len(dq) >= 2 and (now - nuke_cooldown_tracker.get(actor_id, 0.0) > 25.0):
+    if is_modva_actor:
+        recent_bans = sum(1 for _, ev in dq if ev == 'GUILD_BAN_ADD')
+        recent_ch_dels = sum(1 for _, ev in dq if ev == 'CHANNEL_DELETE')
+        triggered = (recent_bans >= 2) or (recent_ch_dels >= 2)
+    else:
+        triggered = len(dq) >= 2
+
+    if triggered and (now - nuke_cooldown_tracker.get(actor_id, 0.0) > 25.0):
         nuke_cooldown_tracker[actor_id] = now
         is_bot = bool(users_by_id.get(actor_id, {}).get('bot', False))
         action_summary = ", ".join(ev for _, ev in dq)
@@ -2628,27 +2646,6 @@ async def shrine_autopost_pinger(http_client: httpx.AsyncClient):
                 res_j = r.json()
                 if res_j.get('status') == 'posted':
                     logging.info(f"🔮 [Shrine] Yeni Sırlar Mabedi kanala atıldı! (week={res_j.get('weekKey')})")
-        except Exception as e:
-            logging.debug(f"[Shrine] Autopost ping error: {e}")
-        await asyncio.sleep(180)
-
-
-async def shrine_autopost_pinger(http_client: httpx.AsyncClient):
-    """Her SalÄ± 18:00 TSÄ°'de SÄ±rlar Mabedi yenilendiÄŸinde gÃ¶rsel kartÄ± otomatik #sÄ±rlar-mabedi kanalÄ±na yollar."""
-    logging.info("[Shrine] Weekly Shrine autopost watcher started...")
-    await asyncio.sleep(35)
-    while True:
-        try:
-            r = await http_client.post(
-                "https://egeva.tr/api/shrine_autopost.php",
-                headers={"X-Bot-Proxy-Key": LEVELS_BOT_KEY, "Content-Type": "application/json"},
-                json={},
-                timeout=25.0
-            )
-            if r.status_code == 200:
-                res_j = r.json()
-                if res_j.get('status') == 'posted':
-                    logging.info(f"ğŸ”® [Shrine] Yeni SÄ±rlar Mabedi kanala atÄ±ldÄ±! (week={res_j.get('weekKey')})")
         except Exception as e:
             logging.debug(f"[Shrine] Autopost ping error: {e}")
         await asyncio.sleep(180)
