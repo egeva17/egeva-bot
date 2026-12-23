@@ -308,7 +308,12 @@ def is_permanent_voice_channel(cid, cname=''):
         or 'ses kanalı oluştur' in (cname or '').lower()
     )
 
+voice_states_hydrated = False
+
 async def cleanup_orphaned_voice_channels(http_client: httpx.AsyncClient):
+    if not voice_states_hydrated:
+        logging.info("[Voice] Skipping startup cleanup until GUILD_CREATE hydrates voice_states.")
+        return
     headers = {'Authorization': f'Bot {BOT_TOKEN}'}
     try:
         resp = await http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/channels", headers=headers)
@@ -319,16 +324,17 @@ async def cleanup_orphaned_voice_channels(http_client: httpx.AsyncClient):
                 trigger_channel_ids.add(ch['id'])
                 continue
             if ch.get('type') == 2 and ch.get('parent_id') == CATEGORY_ID:
-                cid = ch['id']
+                cid = str(ch['id'])
                 cname = ch.get('name', '')
                 if is_permanent_voice_channel(cid, cname):
                     continue
                 if cid not in active_temp_channels and not cname.endswith("Odası"):
                     continue
-                occupied = sum(1 for uid, vcid in voice_states.items() if vcid == cid)
+                occupied = sum(1 for uid, vcid in voice_states.items() if str(vcid or '') == cid)
                 if occupied == 0:
                     await http_client.delete(f"https://discord.com/api/v10/channels/{cid}", headers=headers)
                     active_temp_channels.discard(cid)
+                    logging.info(f"[Voice] Deleted empty temp room on sync: {cname} ({cid})")
     except Exception as e:
         logging.error(f"Voice cleanup error: {e}")
 
@@ -353,7 +359,8 @@ async def create_temp_voice(user_id, member_data, http_client: httpx.AsyncClient
         "user_limit": 0,
         "permission_overwrites": [
             {"id": GUILD_ID, "type": 0, "allow": "1048576", "deny": "0"},
-            {"id": user_id, "type": 1, "allow": "30408720", "deny": "0"}
+            {"id": user_id, "type": 1, "allow": "30408720", "deny": "0"},
+            {"id": "1579163935318212849", "type": 0, "allow": "3146752", "deny": "0"}
         ]
     }
     headers = {'Authorization': f'Bot {BOT_TOKEN}', 'Content-Type': 'application/json'}
@@ -3953,6 +3960,474 @@ async def handle_p100_submission(msg: dict, http_client: httpx.AsyncClient):
     p100_debounce_tasks[user_id] = asyncio.create_task(_runner())
 
 
+# =============================================================================
+# --- KURUCUYA ÖZEL AI KOMUTAN (SADECE OWNER_USER_ID = 982357125672095774) ---
+# =============================================================================
+
+OWNER_COMMANDER_SYSTEM_PROMPT = """Sen Ege'nin (Ege Eren / @egeva, ID: 982357125672095774) Discord sunucusundaki özel yapay zeka asistanı ve yetkili komutanısın.
+Sadece Ege seni etiketlediğinde veya senin mesajına yanıt verdiğinde çalışırsın.
+
+GÖREVİN:
+1. Kanaldaki son mesaj geçmişini, yanıtlanan mesajı, etiketlenen kişileri, ses kanallarını ve rolleri okuyarak Ege'nin isteğini tam anla.
+2. Ege sohbet/soru soruyorsa (ör. "bu ne diyo", "özetle", "kim haklı", genel bir soru) akıllı, samimi, kısa ve net Türkçe cevap ver (`actions: []`).
+3. Ege bir sunucu işlemi istiyorsa (susturma, isim değiştirme, rol verme/alma, ses gizleme/kilitleme, sesten atma/taşıma, mesaj silme, yavaş mod, kanal yeniden adlandırma, rol rengi değiştirme, başka kanala mesaj atma vb.) uygun `actions` listesini doldur ve kısa doğal bir onay cevabı yaz.
+
+KURALLAR:
+- Asla Ege'ye (982357125672095774) veya botun kendisine (1492202181145923694) susturma/kick/ban/rol silme işlemi koyma.
+- "bunu sustur", "şunun adını X yap" gibi ifadelerde hedef kişiyi şu sırayla bul: (1) Ege'nin mesajında etiketlediği kişi (bot hariç), (2) Ege'nin yanıtladığı mesajın sahibi, (3) Son mesaj geçmişindeki bağlamdaki kişi.
+- "şuan olduğum sesi gizle / kilitle / adını değiştir / limiti 2 yap" derse `channel_id` olarak Ege'nin aktif ses kanalı ID'sini kullan.
+- Süre belirtilmezse `timeout_user` için `minutes: 10` kullan. Susturmayı kaldırmak için `minutes: 0` kullan.
+- Rol verirken/alırken mutlaka bağlamda verilen gerçek `role_id`'yi kullan; uydurma ID yazma.
+- Kanal/kişi/rol belirsizse tahmin edip yanlış işlem yapma; `actions: []` döndür ve kısa soru sor.
+
+DESTEKLENEN AKSİYON TİPLERİ (`actions` dizisi içinde):
+- `{"type": "timeout_user", "user_id": "...", "minutes": 10, "reason": "..."}` (0 = susturmayı kaldır)
+- `{"type": "kick_user", "user_id": "...", "reason": "..."}`
+- `{"type": "ban_user", "user_id": "...", "delete_message_seconds": 0, "reason": "..."}`
+- `{"type": "unban_user", "user_id": "..."}`
+- `{"type": "set_nickname", "user_id": "...", "nickname": "Yeni İsim"}` (boş "" = sıfırla)
+- `{"type": "add_role", "user_id": "...", "role_id": "..."}`
+- `{"type": "remove_role", "user_id": "...", "role_id": "..."}`
+- `{"type": "hide_voice", "channel_id": "..."}` (gizler: @everyone göremez/giremez, Ege + ModVa girebilir)
+- `{"type": "unhide_voice", "channel_id": "..."}` (görünür ve açık yapar)
+- `{"type": "lock_voice", "channel_id": "..."}` (kilitler: @everyone bağlanamaz, Ege + ModVa bağlanabilir)
+- `{"type": "unlock_voice", "channel_id": "..."}` (kilidi açar)
+- `{"type": "rename_channel", "channel_id": "...", "name": "Yeni Kanal Adı"}`
+- `{"type": "set_voice_limit", "channel_id": "...", "limit": 2}` (0 = limitsiz)
+- `{"type": "move_user", "user_id": "...", "channel_id": "..."}`
+- `{"type": "disconnect_voice", "user_id": "..."}`
+- `{"type": "server_mute_voice", "user_id": "...", "mute": true}`
+- `{"type": "server_deafen_voice", "user_id": "...", "deaf": true}`
+- `{"type": "delete_messages", "channel_id": "...", "count": 5, "user_id": ""}` (count 1-30; user_id verilirse sadece o kişinin mesajları)
+- `{"type": "slowmode", "channel_id": "...", "seconds": 10}` (0 = kapat)
+- `{"type": "update_role_color", "role_id": "...", "color_hex": "#FF0000"}`
+- `{"type": "send_channel_message", "channel_id": "...", "content": "...", "reply_to_message_id": ""}`
+
+SADECE geçerli JSON döndür:
+{
+  "reply": "Ege'ye verilecek doğal, kısa ve net Türkçe cevap",
+  "actions": []
+}"""
+
+
+async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_cid: str, http_client: httpx.AsyncClient) -> tuple:
+    """Tek bir kurucu aksiyonunu Discord API üzerinden uygular. (ok: bool, detail: str) döner."""
+    atype = str(act.get('type') or '').strip().lower()
+    headers = {'Authorization': f'Bot {BOT_TOKEN}', 'Content-Type': 'application/json'}
+    uid = str(act.get('user_id') or '').strip()
+    cid = str(act.get('channel_id') or '').strip()
+    rid = str(act.get('role_id') or '').strip()
+    reason = str(act.get('reason') or 'Ege AI Komutan').strip()[:180]
+    modva_rid = '1579163935318212849'
+
+    if uid in (OWNER_USER_ID, APPLICATION_ID) and atype in ('timeout_user', 'kick_user', 'ban_user', 'disconnect_voice', 'server_mute_voice', 'server_deafen_voice'):
+        return False, f"Güvenlik: {atype} hedefi kurucu/bot olamaz"
+
+    try:
+        if atype == 'timeout_user' and uid:
+            mins = float(act.get('minutes', 10))
+            if mins <= 0:
+                until = None
+            else:
+                mins = min(mins, 40320)  # Max 28 gün
+                until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=mins)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                headers={**headers, 'X-Audit-Log-Reason': reason},
+                json={'communication_disabled_until': until},
+                timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"timeout({uid}, {mins}dk) HTTP {r.status_code}"
+
+        if atype == 'kick_user' and uid:
+            r = await http_client.delete(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                headers={**headers, 'X-Audit-Log-Reason': reason},
+                timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"kick({uid}) HTTP {r.status_code}"
+
+        if atype == 'ban_user' and uid:
+            del_sec = max(0, min(604800, int(act.get('delete_message_seconds') or 0)))
+            r = await http_client.put(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/bans/{uid}",
+                headers={**headers, 'X-Audit-Log-Reason': reason},
+                json={'delete_message_seconds': del_sec},
+                timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"ban({uid}) HTTP {r.status_code}"
+
+        if atype == 'unban_user' and uid:
+            r = await http_client.delete(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/bans/{uid}",
+                headers={**headers, 'X-Audit-Log-Reason': reason},
+                timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"unban({uid}) HTTP {r.status_code}"
+
+        if atype == 'set_nickname' and uid:
+            nick = str(act.get('nickname') or '').strip()[:32]
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                headers={**headers, 'X-Audit-Log-Reason': reason},
+                json={'nick': nick if nick else None},
+                timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"nick({uid}->{nick or 'sıfırlandı'}) HTTP {r.status_code}"
+
+        if atype == 'add_role' and uid and rid:
+            r = await http_client.put(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}/roles/{rid}",
+                headers={**headers, 'X-Audit-Log-Reason': reason},
+                timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"add_role({uid}, {rid}) HTTP {r.status_code}"
+
+        if atype == 'remove_role' and uid and rid:
+            r = await http_client.delete(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}/roles/{rid}",
+                headers={**headers, 'X-Audit-Log-Reason': reason},
+                timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"remove_role({uid}, {rid}) HTTP {r.status_code}"
+
+        if atype in ('hide_voice', 'unhide_voice', 'lock_voice', 'unlock_voice'):
+            target_vc = cid or owner_voice_cid
+            if not target_vc:
+                return False, "Aktif ses kanalı bulunamadı (önce bir ses kanalına gir)"
+            if atype == 'hide_voice':
+                r = await http_client.put(
+                    f"https://discord.com/api/v10/channels/{target_vc}/permissions/{GUILD_ID}",
+                    headers=headers, json={'type': 0, 'allow': '0', 'deny': '1049600'}, timeout=10.0
+                )
+                await http_client.put(
+                    f"https://discord.com/api/v10/channels/{target_vc}/permissions/{OWNER_USER_ID}",
+                    headers=headers, json={'type': 1, 'allow': '30409744', 'deny': '0'}, timeout=10.0
+                )
+                await http_client.put(
+                    f"https://discord.com/api/v10/channels/{target_vc}/permissions/{modva_rid}",
+                    headers=headers, json={'type': 0, 'allow': '3146752', 'deny': '0'}, timeout=10.0
+                )
+                return (r.status_code in (200, 204)), f"hide_voice({target_vc}) HTTP {r.status_code}"
+            if atype == 'unhide_voice':
+                r = await http_client.put(
+                    f"https://discord.com/api/v10/channels/{target_vc}/permissions/{GUILD_ID}",
+                    headers=headers, json={'type': 0, 'allow': '1049600', 'deny': '0'}, timeout=10.0
+                )
+                return (r.status_code in (200, 204)), f"unhide_voice({target_vc}) HTTP {r.status_code}"
+            if atype == 'lock_voice':
+                r = await http_client.put(
+                    f"https://discord.com/api/v10/channels/{target_vc}/permissions/{GUILD_ID}",
+                    headers=headers, json={'type': 0, 'allow': '0', 'deny': '1048576'}, timeout=10.0
+                )
+                await http_client.put(
+                    f"https://discord.com/api/v10/channels/{target_vc}/permissions/{modva_rid}",
+                    headers=headers, json={'type': 0, 'allow': '3146752', 'deny': '0'}, timeout=10.0
+                )
+                return (r.status_code in (200, 204)), f"lock_voice({target_vc}) HTTP {r.status_code}"
+            if atype == 'unlock_voice':
+                r = await http_client.put(
+                    f"https://discord.com/api/v10/channels/{target_vc}/permissions/{GUILD_ID}",
+                    headers=headers, json={'type': 0, 'allow': '1048576', 'deny': '0'}, timeout=10.0
+                )
+                return (r.status_code in (200, 204)), f"unlock_voice({target_vc}) HTTP {r.status_code}"
+
+        if atype == 'rename_channel':
+            target_ch = cid or owner_voice_cid or default_text_cid
+            new_name = str(act.get('name') or '').strip()[:90]
+            if not target_ch or not new_name:
+                return False, "Kanal veya yeni ad eksik"
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/channels/{target_ch}",
+                headers=headers, json={'name': new_name}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"rename({target_ch}->{new_name}) HTTP {r.status_code}"
+
+        if atype == 'set_voice_limit':
+            target_vc = cid or owner_voice_cid
+            if not target_vc:
+                return False, "Ses kanalı bulunamadı"
+            lim = max(0, min(99, int(act.get('limit') or 0)))
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/channels/{target_vc}",
+                headers=headers, json={'user_limit': lim}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"voice_limit({target_vc}={lim}) HTTP {r.status_code}"
+
+        if atype == 'move_user' and uid:
+            dest = cid or owner_voice_cid
+            if not dest:
+                return False, "Hedef ses kanalı bulunamadı"
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                headers=headers, json={'channel_id': dest}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"move({uid}->{dest}) HTTP {r.status_code}"
+
+        if atype == 'disconnect_voice' and uid:
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                headers=headers, json={'channel_id': None}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"disconnect({uid}) HTTP {r.status_code}"
+
+        if atype == 'server_mute_voice' and uid:
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                headers=headers, json={'mute': bool(act.get('mute', True))}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"server_mute({uid}) HTTP {r.status_code}"
+
+        if atype == 'server_deafen_voice' and uid:
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                headers=headers, json={'deaf': bool(act.get('deaf', True))}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"server_deafen({uid}) HTTP {r.status_code}"
+
+        if atype == 'delete_messages':
+            target_ch = cid or default_text_cid
+            cnt = max(1, min(30, int(act.get('count') or 5)))
+            filter_uid = uid
+            mr = await http_client.get(f"https://discord.com/api/v10/channels/{target_ch}/messages?limit=50", headers=headers, timeout=10.0)
+            if mr.status_code != 200:
+                return False, f"Mesajlar okunamadı (HTTP {mr.status_code})"
+            mids = []
+            for m in mr.json():
+                if filter_uid and str((m.get('author') or {}).get('id', '')) != filter_uid:
+                    continue
+                mids.append(str(m['id']))
+                if len(mids) >= cnt:
+                    break
+            if not mids:
+                return True, "Silinecek mesaj bulunamadı"
+            if len(mids) == 1:
+                dr = await http_client.delete(f"https://discord.com/api/v10/channels/{target_ch}/messages/{mids[0]}", headers=headers, timeout=10.0)
+                return (dr.status_code in (200, 204)), f"delete_msg(1) HTTP {dr.status_code}"
+            dr = await http_client.post(
+                f"https://discord.com/api/v10/channels/{target_ch}/messages/bulk-delete",
+                headers=headers, json={'messages': mids}, timeout=10.0
+            )
+            return (dr.status_code in (200, 204)), f"bulk_delete({len(mids)}) HTTP {dr.status_code}"
+
+        if atype == 'slowmode':
+            target_ch = cid or default_text_cid
+            sec = max(0, min(21600, int(act.get('seconds') or 0)))
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/channels/{target_ch}",
+                headers=headers, json={'rate_limit_per_user': sec}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"slowmode({target_ch}={sec}s) HTTP {r.status_code}"
+
+        if atype == 'update_role_color' and rid:
+            hex_c = str(act.get('color_hex') or '').strip().lstrip('#')
+            if not re.fullmatch(r'[0-9a-fA-F]{6}', hex_c):
+                return False, "Geçersiz renk kodu"
+            color_int = int(hex_c, 16)
+            r = await http_client.patch(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles/{rid}",
+                headers=headers, json={'color': color_int}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"role_color({rid}=#{hex_c}) HTTP {r.status_code}"
+
+        if atype == 'send_channel_message':
+            target_ch = cid or default_text_cid
+            msg_txt = str(act.get('content') or '').strip()[:1900]
+            if not msg_txt:
+                return False, "Gönderilecek mesaj boş"
+            body = {'content': msg_txt}
+            rep_id = str(act.get('reply_to_message_id') or '').strip()
+            if rep_id:
+                body['message_reference'] = {'message_id': rep_id, 'fail_if_not_exists': False}
+            r = await http_client.post(
+                f"https://discord.com/api/v10/channels/{target_ch}/messages",
+                headers=headers, json=body, timeout=10.0
+            )
+            return (r.status_code in (200, 201)), f"send_msg({target_ch}) HTTP {r.status_code}"
+
+        return False, f"Bilinmeyen/eksik aksiyon: {atype}"
+    except Exception as e:
+        return False, f"{atype} hatası: {e}"
+
+
+async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
+    """SADECE OWNER_USER_ID (982357125672095774) botu etiketlediğinde veya yanıtladığında çalışan akıllı komutan."""
+    author = msg.get('author') or {}
+    if str(author.get('id', '')) != OWNER_USER_ID:
+        return  # Başka HİÇBİR kullanıcı için sıfır API maliyeti!
+    if author.get('bot') or msg.get('webhook_id'):
+        return
+
+    cid = str(msg.get('channel_id', ''))
+    mid = str(msg.get('id', ''))
+    content = (msg.get('content') or '').strip()
+    if not cid or not mid:
+        return
+
+    # #egeva-bot kanalında veya alt başlıklarında çakışma olmasın (orada zaten AI destek çalışıyor)
+    if cid == EGEVA_BOT_CHANNEL_ID or cid in support_threads:
+        return
+
+    # Tetikleyici: Bot etiketlenmiş VEYA botun bir mesajına yanıt verilmiş olmalı
+    bot_mentioned = (f"<@{APPLICATION_ID}>" in content) or (f"<@!{APPLICATION_ID}>" in content)
+    ref_msg = msg.get('referenced_message') or {}
+    replied_to_bot = str((ref_msg.get('author') or {}).get('id', '')) == APPLICATION_ID
+    if not bot_mentioned and not replied_to_bot:
+        return
+
+    if not GEMINI_API_KEY:
+        return
+
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+    try:
+        await http_client.post(f"https://discord.com/api/v10/channels/{cid}/typing", headers=headers, timeout=5.0)
+    except Exception:
+        pass
+
+    # 1. Kanaldaki son 20 mesajı çek
+    history_lines = []
+    try:
+        hr = await http_client.get(f"https://discord.com/api/v10/channels/{cid}/messages?limit=20", headers=headers, timeout=10.0)
+        if hr.status_code == 200:
+            hist = list(reversed(hr.json()))
+            for hm in hist:
+                ha = hm.get('author') or {}
+                h_uid = str(ha.get('id', ''))
+                h_name = ha.get('global_name') or ha.get('username') or 'Kullanıcı'
+                h_txt = (hm.get('content') or '').strip()[:300]
+                if not h_txt and hm.get('attachments'):
+                    h_txt = f"[{len(hm['attachments'])} ek dosya]"
+                history_lines.append(f"[mid={hm.get('id')}] {h_name} (id={h_uid}): {h_txt}")
+    except Exception as he:
+        logging.debug(f"[OwnerCmd] History fetch error: {he}")
+
+    # 2. Sunucu rolleri ve kanalları (kısa özet)
+    roles_lines = []
+    channels_lines = []
+    try:
+        rr, cr = await asyncio.gather(
+            http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/roles", headers=headers, timeout=8.0),
+            http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/channels", headers=headers, timeout=8.0),
+            return_exceptions=True
+        )
+        if not isinstance(rr, Exception) and rr.status_code == 200:
+            rlist = sorted(rr.json(), key=lambda x: x.get('position', 0), reverse=True)
+            for rl in rlist[:80]:
+                if rl.get('name') != '@everyone':
+                    roles_lines.append(f"{rl.get('name')}={rl.get('id')}")
+        if not isinstance(cr, Exception) and cr.status_code == 200:
+            for ch in cr.json():
+                if ch.get('type') in (0, 2, 5):
+                    ctype = 'SES' if ch.get('type') == 2 else 'YAZI'
+                    channels_lines.append(f"[{ctype}] {ch.get('name')}={ch.get('id')}")
+    except Exception:
+        pass
+
+    # 3. Aktif ses durumu
+    owner_voice_cid = str(voice_states.get(OWNER_USER_ID) or '')
+    voice_summary = []
+    for v_uid, v_cid in list(voice_states.items()):
+        if v_cid:
+            voice_summary.append(f"uid={v_uid}@vc={v_cid}")
+
+    # 4. Yanıtlanan mesaj ve etiketler
+    ref_info = ""
+    if ref_msg:
+        ra = ref_msg.get('author') or {}
+        ref_info = f"Yanıtlanan Mesaj: [mid={ref_msg.get('id')}] {ra.get('username')} (id={ra.get('id')}): {(ref_msg.get('content') or '')[:300]}"
+    mentions_info = ", ".join(
+        f"{m.get('username')}(id={m.get('id')})"
+        for m in (msg.get('mentions') or [])
+        if str(m.get('id', '')) != APPLICATION_ID
+    )
+
+    user_prompt = (
+        f"Şu Anki Metin Kanalı ID: {cid}\n"
+        f"Ege'nin Aktif Ses Kanalı ID: {owner_voice_cid or 'YOK'}\n"
+        f"Aktif Sestekiler: {', '.join(voice_summary[:30]) or 'Kimse yok'}\n"
+        f"Etiketlenen Kişiler (bot hariç): {mentions_info or 'Yok'}\n"
+        f"{ref_info}\n\n"
+        f"--- KANALLAR ---\n" + ", ".join(channels_lines[:50]) + "\n\n"
+        f"--- ROLLER (Ad=ID) ---\n" + ", ".join(roles_lines) + "\n\n"
+        f"--- SON MESAJ GEÇMİŞİ ---\n" + "\n".join(history_lines) + "\n\n"
+        f"--- EGE'NİN KOMUTU ---\n{content}"
+    )
+
+    payload = {
+        'systemInstruction': {'parts': [{'text': OWNER_COMMANDER_SYSTEM_PROMPT}]},
+        'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
+        'generationConfig': {
+            'temperature': 0.25,
+            'maxOutputTokens': 1024,
+            'responseMimeType': 'application/json'
+        }
+    }
+
+    parsed = None
+    async with httpx.AsyncClient(timeout=35.0) as ai_client:
+        for model_name in GEMINI_MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            try:
+                resp = await ai_client.post(url, json=payload)
+                if resp.status_code == 200:
+                    cands = resp.json().get('candidates') or []
+                    if cands:
+                        raw_txt = ''.join(
+                            p.get('text', '')
+                            for p in (cands[0].get('content', {}).get('parts') or [])
+                            if p.get('text') and not p.get('thought')
+                        ).strip()
+                        if raw_txt:
+                            clean_json = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw_txt, flags=re.IGNORECASE).strip()
+                            obj = json.loads(clean_json)
+                            if isinstance(obj, dict):
+                                parsed = obj
+                                break
+                elif resp.status_code in (429, 503):
+                    continue
+            except Exception as ae:
+                logging.warning(f"[OwnerCmd] {model_name} err: {ae}")
+
+    if not parsed:
+        await http_client.post(
+            f"https://discord.com/api/v10/channels/{cid}/messages",
+            headers=headers,
+            json={
+                'content': '⚠️ Şu an AI servisi yanıt vermedi kanka, birazdan tekrar dene.',
+                'message_reference': {'message_id': mid, 'fail_if_not_exists': False}
+            },
+            timeout=10.0
+        )
+        return
+
+    actions = parsed.get('actions') or []
+    reply_text = str(parsed.get('reply') or '').strip()
+    failed_notes = []
+
+    for act in actions[:8]:
+        if isinstance(act, dict):
+            ok, detail = await _execute_owner_action(act, cid, owner_voice_cid, http_client)
+            logging.info(f"[OwnerCmd] action={act.get('type')} ok={ok} detail={detail}")
+            if not ok:
+                failed_notes.append(detail)
+
+    if failed_notes:
+        fail_str = "\n⚠️ Yapılamayan: " + " | ".join(failed_notes)
+        reply_text = (reply_text + fail_str).strip() if reply_text else ("⚠️ İşlem yapılamadı: " + " | ".join(failed_notes))
+
+    if reply_text:
+        await http_client.post(
+            f"https://discord.com/api/v10/channels/{cid}/messages",
+            headers=headers,
+            json={
+                'content': reply_text[:1950],
+                'message_reference': {'message_id': mid, 'fail_if_not_exists': False}
+            },
+            timeout=10.0
+        )
+
+
+
 # --- Ana Gateway Döngüsü ---
 
 async def gateway_loop():
@@ -3965,7 +4440,6 @@ async def gateway_loop():
         await warm_cache(http_client)
         asyncio.create_task(_ensure_egeva_dbd_cache(http_client))
         await refresh_invites(http_client)
-        await cleanup_orphaned_voice_channels(http_client)
         mod_role_id, mod_role_status = await ensure_modva_role(http_client)
         if mod_role_id:
             logging.info(f"✅ ModVa rolü hazır: {mod_role_id}")
@@ -4048,11 +4522,14 @@ async def gateway_loop():
                                     logging.info(f"✅ Gateway READY as {d.get('user', {}).get('username')} (ID: {d.get('user', {}).get('id')})")
                                     asyncio.create_task(catchup_missed_joins(http_client))
                                 elif t == 'GUILD_CREATE':
+                                    global voice_states_hydrated
                                     members_by_id = {str(m.get('user', {}).get('id', '')): m for m in d.get('members', []) if m.get('user')}
+                                    voice_states.clear()
                                     voice_member_meta.clear()
                                     for vs in d.get('voice_states', []):
                                         voice_states[vs['user_id']] = vs['channel_id']
                                         update_voice_member_xp_state(vs, members_by_id.get(str(vs.get('user_id', ''))))
+                                    voice_states_hydrated = True
                                     for ch in d.get('channels', []):
                                         cname = ch.get('name', '')
                                         cid_str = str(ch.get('id', ''))
@@ -4068,6 +4545,7 @@ async def gateway_loop():
                                             and cname.endswith("Odası")
                                         ):
                                             active_temp_channels.add(ch['id'])
+                                    asyncio.create_task(cleanup_orphaned_voice_channels(http_client))
                                 elif t in ('CHANNEL_CREATE', 'CHANNEL_UPDATE'):
                                     if is_trigger_channel_obj(d):
                                         trigger_channel_ids.add(d['id'])
@@ -4101,6 +4579,7 @@ async def gateway_loop():
                                     track_chat_xp(d)
                                     asyncio.create_task(handle_message_security(d, http_client))
                                     asyncio.create_task(handle_p100_submission(d, http_client))
+                                    asyncio.create_task(handle_owner_ai_commander(d, http_client))
                                     asyncio.create_task(handle_ai_support_message(d, http_client))
                                     if d.get('attachments'):
                                         asyncio.create_task(precache_attachments(d['id'], d['attachments'], http_client))
