@@ -3977,8 +3977,49 @@ async def handle_p100_submission(msg: dict, http_client: httpx.AsyncClient):
 
 owner_cmd_memory = defaultdict(lambda: deque(maxlen=6))
 
+# Ege'nin sohbet/soru-cevap izni verdiği kullanıcılar (sadece sohbet, HİÇBİR yönetim yetkisi yok!)
+AI_ALLOWED_USERS_FILE = os.path.join(BASE_DIR, 'owner_ai_allowed_users.json')
+ai_guest_rate_tracker = defaultdict(deque)  # user_id -> deque[timestamps]
+ai_guest_limit_notice_ts = {}               # user_id -> last limit warning ts
+AI_GUEST_COOLDOWN_SEC = 8.0
+AI_GUEST_WINDOW_SEC = 600.0
+AI_GUEST_MAX_PER_WINDOW = 15
+
+
+def _load_ai_allowed_users() -> dict:
+    try:
+        if os.path.exists(AI_ALLOWED_USERS_FILE):
+            with open(AI_ALLOWED_USERS_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items() if str(k).isdigit()}
+    except Exception as e:
+        logging.warning(f"[OwnerCmd] ai_allowed_users load err: {e}")
+    return {}
+
+
+def _save_ai_allowed_users():
+    try:
+        with open(AI_ALLOWED_USERS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(ai_chat_allowed_users, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.warning(f"[OwnerCmd] ai_allowed_users save err: {e}")
+
+
+ai_chat_allowed_users = _load_ai_allowed_users()
+
+GUEST_AI_CHAT_SYSTEM_PROMPT = """Sen Ege'nin (Ege Eren / @egeva) Discord sunucusundaki yapay zeka asistanısın.
+Şu an seninle konuşan kişi Ege DEĞİL; Ege'nin sana sadece sohbet ve soru-cevap izni verdiği bir sunucu üyesidir.
+
+KURALLAR:
+1. Kullanıcının sorusunu veya mesajını, kanaldaki son mesaj geçmişini de dikkate alarak samimi, zeki, doğal ve akıcı Türkçe ile doğrudan cevapla.
+2. KONU DIŞI DBD KARIŞTIRMA YASAĞI: Konu Dead by Daylight ile alakalı DEĞİLSE cevabına asla durduk yerde Dead by Daylight, jeneratör, skill check, kanca, katil, kurban, perk gibi oyun terimleri veya zorlama oyun benzetmeleri ekleme.
+3. ASLA OYALAMA YOK: Tek seferde tam cevabı ver; "bekle hazırlıyorum", "inceleyip döneceğim" gibi oyalayıcı ifadeler yazma.
+4. YAPAY HİTAP YOK: "Başkanım", "Komutanım", "Efendim" gibi robotik hitaplar kullanma; normal, samimi bir arkadaş gibi konuş.
+5. YETKİ SINIRI (KESİN): Bu kullanıcının HİÇBİR sunucu yönetimi, moderasyon, susturma, kick, ban, rol verme/alma, isim değiştirme, ses kanalı gizleme/kilitleme, mesaj silme, DM gönderme veya başka birine izin verme yetkisi YOKTUR! Böyle bir şey isterse "Bu yetki sadece Ege'de var, ben sadece sohbet ve sorularına bakabiliyorum." tarzı kısa ve doğal şekilde reddet; asla yapmış gibi davranma."""
+
 OWNER_COMMANDER_SYSTEM_PROMPT = """Sen Ege'nin (Ege Eren / @egeva, ID: 982357125672095774) Discord sunucusundaki özel yapay zeka asistanısın.
-Sadece Ege seni etiketlediğinde veya senin mesajına yanıt verdiğinde çalışırsın.
+Sadece Ege seni etiketlediğinde veya senin mesajına yanıt verdiğinde tam yetkiyle çalışırsın. Ege'nin `allow_ai_chat_user` ile izin verdiği diğer kişiler ise sadece soru sorup sohbet edebilir (yönetim yetkileri asla olmaz).
 
 GÖREVİN:
 1. Kanaldaki son mesaj geçmişini, yanıtlanan mesajı, etiketlenen kişileri, onların sunucu profili/rolleri/mesajlarını, ses kanallarını ve rolleri okuyarak Ege'nin isteğini tam anla.
@@ -4000,7 +4041,8 @@ DİĞER KURALLAR:
 - "şuan olduğum sesi gizle / kilitle / adını değiştir / limiti 2 yap" derse `channel_id` olarak Ege'nin aktif ses kanalı ID'sini kullan.
 - Süre belirtilmezse `timeout_user` için `minutes: 10` kullan. Susturmayı kaldırmak için `minutes: 0` kullan.
 - Rol verirken/alırken mutlaka bağlamda verilen gerçek `role_id`'yi kullan; uydurma ID yazma.
-- Kullanıcı gerektiren tüm aksiyonlarda (`timeout_user`, `set_voice_whitelist`, `allow_channel_user`, `deny_channel_user`, `send_dm`, `move_user` vb.) ID bilmiyorsan kullanıcının sunucu adını/nickini/kullanıcı adını doğrudan yazabilirsin — bot Discord API üzerinden otomatik arayarak ID'sini bulur! ASLA "ID'lerini at" diye kullanıcıyı uğraştırma!
+- Kullanıcı gerektiren tüm aksiyonlarda (`timeout_user`, `set_voice_whitelist`, `allow_channel_user`, `deny_channel_user`, `send_dm`, `move_user`, `allow_ai_chat_user`, `revoke_ai_chat_user` vb.) ID bilmiyorsan kullanıcının sunucu adını/nickini/kullanıcı adını doğrudan yazabilirsin — bot Discord API üzerinden otomatik arayarak ID'sini bulur! ASLA "ID'lerini at" diye kullanıcıyı uğraştırma!
+- **CEVAP VERME YETKİSİ KURALI (ÇOK ÖNEMLİ!):** Ege "bundan sonra @X'in sorularına cevap ver", "bunun da sorularına cevap ver", "X ile konuşabilirsin" gibi bir şey derse MUTLAKA `allow_ai_chat_user` aksiyonunu `actions` listesine ekle! Sadece sözle "tamam cevap vereceğim" yazmak yetkiyi AÇMAZ; aksiyonu eklemezsen bot o kişiye asla cevap vermez! Aynı şekilde "artık buna cevap verme / yetkisini al / kimseye cevap verme" derse mutlaka `revoke_ai_chat_user` aksiyonunu koy.
 - Kanal/rol tamamen belirsizse tahmin edip yanlış işlem yapma; `actions: []` döndür ve kısa soru sor.
 
 DESTEKLENEN AKSİYON TİPLERİ (`actions` dizisi içinde):
@@ -4029,6 +4071,8 @@ DESTEKLENEN AKSİYON TİPLERİ (`actions` dizisi içinde):
 - `{"type": "update_role_color", "role_id": "...", "color_hex": "#FF0000"}`
 - `{"type": "send_channel_message", "channel_id": "...", "content": "...", "reply_to_message_id": ""}`
 - `{"type": "send_dm", "user_id": "...", "content": "..."}` (hedef kullanıcıya bottan özel DM gönderir)
+- `{"type": "allow_ai_chat_user", "user_id": "ID veya isim", "users": []}` (belirli bir kişiye veya `users` listesindeki kişilere botu etiketleyip/yanıtlayarak soru sorma & sohbet etme izni verir; sunucu yönetim yetkisi VERMEZ!)
+- `{"type": "revoke_ai_chat_user", "user_id": "ID veya isim", "users": [], "all": false}` (kişinin botla sohbet iznini geri alır; `all: true` verilirse izinli herkesi temizler)
 
 SADECE geçerli JSON döndür:
 {
@@ -4394,18 +4438,91 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
                 return False, "Kullanıcının DM'leri kapalı (HTTP 403)"
             return (dm_send.status_code in (200, 201)), f"send_dm({uid}) HTTP {dm_send.status_code}"
 
+        if atype == 'allow_ai_chat_user':
+            raw_targets = []
+            if isinstance(act.get('users'), list):
+                raw_targets.extend(act.get('users'))
+            if uid_raw:
+                raw_targets.append(uid_raw)
+            added_labels = []
+            not_found = []
+            for raw_t in raw_targets:
+                rt = str(raw_t or '').strip()
+                if not rt:
+                    continue
+                t_uid = await _resolve_guild_member_id(rt, http_client)
+                if not t_uid:
+                    not_found.append(rt)
+                    continue
+                if t_uid in (OWNER_USER_ID, APPLICATION_ID):
+                    continue
+                label = rt
+                try:
+                    mr = await http_client.get(
+                        f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{t_uid}",
+                        headers=headers, timeout=6.0
+                    )
+                    if mr.status_code == 200:
+                        md = mr.json()
+                        mu = md.get('user') or {}
+                        label = md.get('nick') or mu.get('global_name') or mu.get('username') or rt
+                except Exception:
+                    pass
+                ai_chat_allowed_users[t_uid] = str(label)
+                added_labels.append(f"{label}({t_uid})")
+            if added_labels:
+                _save_ai_allowed_users()
+                extra = f" | Bulunamayan: {', '.join(not_found)}" if not_found else ""
+                return True, f"allow_ai_chat({', '.join(added_labels)}){extra}"
+            return False, f"allow_ai_chat hedefi bulunamadı: {', '.join(not_found) or 'boş'}"
+
+        if atype == 'revoke_ai_chat_user':
+            if bool(act.get('all')):
+                cnt = len(ai_chat_allowed_users)
+                ai_chat_allowed_users.clear()
+                _save_ai_allowed_users()
+                return True, f"revoke_ai_chat(ALL, {cnt} kişi silindi)"
+            raw_targets = []
+            if isinstance(act.get('users'), list):
+                raw_targets.extend(act.get('users'))
+            if uid_raw:
+                raw_targets.append(uid_raw)
+            removed = []
+            for raw_t in raw_targets:
+                rt = str(raw_t or '').strip()
+                if not rt:
+                    continue
+                t_uid = await _resolve_guild_member_id(rt, http_client)
+                if not t_uid:
+                    # Doğrudan kayıtlı etiketlerde ara
+                    rtl = rt.lower()
+                    for k_uid, k_lbl in list(ai_chat_allowed_users.items()):
+                        if rtl in k_lbl.lower():
+                            t_uid = k_uid
+                            break
+                if t_uid and t_uid in ai_chat_allowed_users:
+                    old_lbl = ai_chat_allowed_users.pop(t_uid)
+                    removed.append(f"{old_lbl}({t_uid})")
+            if removed:
+                _save_ai_allowed_users()
+                return True, f"revoke_ai_chat({', '.join(removed)})"
+            return False, "revoke_ai_chat: belirtilen kişi zaten izin listesinde değil"
+
         return False, f"Bilinmeyen/eksik aksiyon: {atype}"
     except Exception as e:
         return False, f"{atype} hatası: {e}"
 
 
 async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
-    """SADECE OWNER_USER_ID (982357125672095774) botu etiketlediğinde veya yanıtladığında çalışan akıllı komutan."""
+    """Kurucu (OWNER_USER_ID) tam yetkili AI komutanı + Ege'nin sohbet izni verdiği üyeler için salt sohbet modu."""
     author = msg.get('author') or {}
-    if str(author.get('id', '')) != OWNER_USER_ID:
-        return  # Başka HİÇBİR kullanıcı için sıfır API maliyeti!
     if author.get('bot') or msg.get('webhook_id'):
         return
+    author_id = str(author.get('id', ''))
+    is_owner = (author_id == OWNER_USER_ID)
+    is_allowed_guest = (not is_owner) and (author_id in ai_chat_allowed_users)
+    if not is_owner and not is_allowed_guest:
+        return  # Başka HİÇBİR kullanıcı için sıfır API maliyeti!
 
     cid = str(msg.get('channel_id', ''))
     mid = str(msg.get('id', ''))
@@ -4428,6 +4545,105 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         return
 
     headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+
+    # --- İZİNLİ ÜYE (SALT SOHBET / SORU-CEVAP MODU - SIFIR YÖNETİM YETKİSİ) ---
+    if is_allowed_guest:
+        now_ts = time.time()
+        dq = ai_guest_rate_tracker[author_id]
+        while dq and (now_ts - dq[0]) > AI_GUEST_WINDOW_SEC:
+            dq.popleft()
+        if dq and (now_ts - dq[-1]) < AI_GUEST_COOLDOWN_SEC:
+            return  # 8 sn spam koruması
+        if len(dq) >= AI_GUEST_MAX_PER_WINDOW:
+            last_warn = ai_guest_limit_notice_ts.get(author_id, 0.0)
+            if (now_ts - last_warn) > 120.0:
+                ai_guest_limit_notice_ts[author_id] = now_ts
+                await http_client.post(
+                    f"https://discord.com/api/v10/channels/{cid}/messages",
+                    headers=headers,
+                    json={
+                        'content': '⏳ Çok hızlı gidiyorsun kanka, biraz soluklan 1-2 dakika sonra tekrar yaz.',
+                        'message_reference': {'message_id': mid, 'fail_if_not_exists': False}
+                    },
+                    timeout=10.0
+                )
+            return
+        dq.append(now_ts)
+
+        try:
+            await http_client.post(f"https://discord.com/api/v10/channels/{cid}/typing", headers=headers, timeout=5.0)
+        except Exception:
+            pass
+
+        guest_hist = []
+        try:
+            hr = await http_client.get(f"https://discord.com/api/v10/channels/{cid}/messages?limit=25", headers=headers, timeout=10.0)
+            if hr.status_code == 200:
+                for hm in reversed(hr.json()):
+                    ha = hm.get('author') or {}
+                    h_name = ha.get('global_name') or ha.get('username') or 'Kullanıcı'
+                    h_txt = (hm.get('content') or '').strip()[:300]
+                    if not h_txt and hm.get('attachments'):
+                        h_txt = f"[{len(hm['attachments'])} ek dosya]"
+                    guest_hist.append(f"{h_name}: {h_txt}")
+        except Exception:
+            pass
+
+        member_obj = msg.get('member') or {}
+        caller_name = member_obj.get('nick') or author.get('global_name') or author.get('username') or ai_chat_allowed_users.get(author_id, 'Üye')
+        ref_line = ""
+        if ref_msg:
+            ra = ref_msg.get('author') or {}
+            ref_line = f"Yanıtladığı Mesaj ({ra.get('global_name') or ra.get('username')}): {(ref_msg.get('content') or '')[:300]}\n"
+
+        guest_prompt = (
+            f"Konuşan Üye: {caller_name} (id={author_id})\n"
+            f"{ref_line}"
+            f"--- KANALDAKİ SON MESAJLAR ---\n" + "\n".join(guest_hist) + "\n\n"
+            f"--- ÜYENİN MESAJI ---\n{content}"
+        )
+        guest_payload = {
+            'systemInstruction': {'parts': [{'text': GUEST_AI_CHAT_SYSTEM_PROMPT}]},
+            'contents': [{'role': 'user', 'parts': [{'text': guest_prompt}]}],
+            'generationConfig': {
+                'temperature': 0.5,
+                'maxOutputTokens': 1200,
+            }
+        }
+        reply_txt = ""
+        async with httpx.AsyncClient(timeout=30.0) as ai_client:
+            for model_name in GEMINI_MODELS:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+                try:
+                    resp = await ai_client.post(url, json=guest_payload)
+                    if resp.status_code == 200:
+                        cands = resp.json().get('candidates') or []
+                        if cands:
+                            raw_txt = ''.join(
+                                p.get('text', '')
+                                for p in (cands[0].get('content', {}).get('parts') or [])
+                                if p.get('text') and not p.get('thought')
+                            ).strip()
+                            if raw_txt:
+                                reply_txt = raw_txt
+                                break
+                    elif resp.status_code in (429, 503):
+                        continue
+                except Exception as ae:
+                    logging.warning(f"[GuestAI] {model_name} err: {ae}")
+
+        if reply_txt:
+            await http_client.post(
+                f"https://discord.com/api/v10/channels/{cid}/messages",
+                headers=headers,
+                json={
+                    'content': reply_txt[:1950],
+                    'message_reference': {'message_id': mid, 'fail_if_not_exists': False}
+                },
+                timeout=10.0
+            )
+        return
+
     try:
         await http_client.post(f"https://discord.com/api/v10/channels/{cid}/typing", headers=headers, timeout=5.0)
     except Exception:
@@ -4547,11 +4763,13 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         if str(m.get('id', '')) != APPLICATION_ID
     )
     mem_lines = [f"Ege: {it['q']}\nBot: {it['a']}" for it in owner_cmd_memory[cid]]
+    allowed_summary = ", ".join(f"{lbl}(id={k})" for k, lbl in ai_chat_allowed_users.items()) or "Kimse yok (sadece Ege)"
 
     user_prompt = (
         f"Şu Anki Metin Kanalı ID: {cid}\n"
         f"Ege'nin Aktif Ses Kanalı ID: {owner_voice_cid or 'YOK'}\n"
         f"Aktif Sestekiler: {', '.join(voice_summary[:30]) or 'Kimse yok'}\n"
+        f"Botla Sohbet İzni Olanlar (sadece soru-cevap): {allowed_summary}\n"
         f"Etiketlenen Kişiler (bot hariç): {mentions_info or 'Yok'}\n"
         f"{ref_info}\n\n"
         + (("--- HEDEF KİŞİ PROFİL & MESAJ DOSYASI ---\n" + "\n\n".join(dossiers) + "\n\n") if dossiers else "")
