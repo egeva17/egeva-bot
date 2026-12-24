@@ -13,6 +13,7 @@ import asyncio
 import base64
 from collections import OrderedDict, deque, defaultdict
 import datetime
+import fractions
 import html as html_lib
 import json
 import logging
@@ -27,15 +28,23 @@ import httpx
 import websockets
 from aiohttp import web
 
-# Opsiyonel Sesli Konuşma / TTS Modülleri (discord.py[voice] + davey + edge-tts + imageio-ffmpeg)
+# Opsiyonel Sesli Konuşma / TTS Modülleri (discord.py[voice] + davey + edge-tts + PyAV libopus)
 try:
     import discord as _discord_voice_lib
     import edge_tts as _edge_tts_lib
-    import imageio_ffmpeg as _imageio_ffmpeg_lib
+    try:
+        import av as _pyav_lib
+    except Exception:
+        _pyav_lib = None
+    try:
+        import imageio_ffmpeg as _imageio_ffmpeg_lib
+    except Exception:
+        _imageio_ffmpeg_lib = None
     VOICE_TTS_AVAILABLE = True
 except Exception as _v_imp_err:
     _discord_voice_lib = None
     _edge_tts_lib = None
+    _pyav_lib = None
     _imageio_ffmpeg_lib = None
     VOICE_TTS_AVAILABLE = False
     logging.warning(f"[VoiceTTS] Opsiyonel ses kütüphaneleri yüklü değil: {_v_imp_err}")
@@ -3273,6 +3282,7 @@ async def handle_health_check(request):
             "proxy_fallbacks": GATEWAY_STATE["proxy_fallbacks"],
             "ai_support_enabled": bool(GEMINI_API_KEY),
             "web_search_provider": "serper" if SERPER_API_KEY else ("tavily" if TAVILY_API_KEY else "fallback"),
+            "voice_tts": VOICE_LAST_DEBUG,
             "last_error": GATEWAY_STATE["last_error"],
         }, ensure_ascii=False),
         content_type="application/json"
@@ -4979,6 +4989,102 @@ _voice_helper_client = None
 _voice_helper_ready = None
 _voice_play_lock = None
 _voice_active_task = None
+VOICE_LAST_DEBUG = {
+    "available": VOICE_TTS_AVAILABLE,
+    "pyav": bool(_pyav_lib is not None),
+    "status": "idle",
+    "encoder": "",
+    "mp3_bytes": 0,
+    "packets": 0,
+    "elapsed": 0.0,
+    "error": "",
+}
+
+
+def _encode_mp3_to_opus_packets_pyav(mp3_path: str) -> list:
+    """PyAV'ın gömülü gerçek Xiph libopus kodlayıcısıyla MP3'ü birebir 48kHz stereo 20ms (960 sample) Discord Opus paketlerine çevirir."""
+    if _pyav_lib is None:
+        raise RuntimeError("PyAV (av) paketi kurulu değil")
+    packets = [b'\xf8\xff\xfe'] * 5  # Başlangıç sessizlik paketleri (Discord/DAVE ilk kare ısınması)
+    in_container = _pyav_lib.open(mp3_path)
+    try:
+        resampler = _pyav_lib.AudioResampler(format='s16', layout='stereo', rate=48000)
+        fifo = _pyav_lib.AudioFifo()
+        enc = _pyav_lib.CodecContext.create('libopus', 'w')
+        enc.rate = 48000
+        enc.layout = 'stereo'
+        enc.format = 's16'
+        enc.bit_rate = 96000
+        enc.time_base = fractions.Fraction(1, 48000)
+        enc.open()
+
+        pts = 0
+        tb = fractions.Fraction(1, 48000)
+        for frame in in_container.decode(audio=0):
+            for rf in resampler.resample(frame):
+                rf.pts = None
+                fifo.write(rf)
+                while fifo.samples >= 960:
+                    chunk = fifo.read(960)
+                    chunk.pts = pts
+                    chunk.time_base = tb
+                    pts += chunk.samples
+                    for pkt in enc.encode(chunk):
+                        b = bytes(pkt)
+                        if b:
+                            packets.append(b)
+        # Resampler flush
+        for rf in resampler.resample(None):
+            rf.pts = None
+            fifo.write(rf)
+        while fifo.samples >= 960:
+            chunk = fifo.read(960)
+            chunk.pts = pts
+            chunk.time_base = tb
+            pts += chunk.samples
+            for pkt in enc.encode(chunk):
+                b = bytes(pkt)
+                if b:
+                    packets.append(b)
+        if fifo.samples > 0:
+            rem = fifo.read(fifo.samples)
+            rem.pts = pts
+            rem.time_base = tb
+            for pkt in enc.encode(rem):
+                b = bytes(pkt)
+                if b:
+                    packets.append(b)
+        for pkt in enc.encode(None):
+            b = bytes(pkt)
+            if b:
+                packets.append(b)
+    finally:
+        in_container.close()
+    packets.extend([b'\xf8\xff\xfe'] * 5)
+    return packets
+
+
+def _make_preencoded_opus_source(opus_packets: list):
+    """Önceden kodlanmış 20ms libopus paketlerini discord.py AudioPlayer'a doğrudan akıtan sıfır-subprocess kaynak."""
+    class _PreEncodedOpusAudio(_discord_voice_lib.AudioSource):
+        def __init__(self, pkts):
+            self._pkts = pkts
+            self._idx = 0
+
+        def is_opus(self) -> bool:
+            return True
+
+        def read(self) -> bytes:
+            if self._idx >= len(self._pkts):
+                return b''
+            data = self._pkts[self._idx]
+            self._idx += 1
+            return data
+
+        def cleanup(self):
+            self._pkts = []
+
+    return _PreEncodedOpusAudio(opus_packets)
 
 
 def _ensure_voice_primitives():
@@ -5069,7 +5175,7 @@ async def _encode_mp3_to_ogg_opus(mp3_path: str, ogg_path: str, ffmpeg_exe: str)
 
 
 async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str, report_cid: str = '', http_client: httpx.AsyncClient = None):
-    """Edge-TTS ile MP3 üretir, Ogg/Opus'a çevirir, ses kanalına girer, codec='copy' ile okur ve bitince çıkar."""
+    """Edge-TTS ile MP3 üretir, PyAV gerçek libopus ile 20ms Discord Opus paketlerine çevirir, ses kanalına girer ve okur."""
     _ensure_voice_primitives()
     clean_txt = _clean_tts_text(spoken_text)
     if not clean_txt:
@@ -5079,17 +5185,39 @@ async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str, 
     tmp_ogg = os.path.join(tempfile.gettempdir(), f"egeva_tts_{ts_tag}.ogg")
     vc = None
     err_to_report = ''
+    VOICE_LAST_DEBUG.update({"status": "starting", "encoder": "", "mp3_bytes": 0, "packets": 0, "elapsed": 0.0, "error": ""})
     async with _voice_play_lock:
         try:
             # 1) Doğal Türkçe erkek sesi (edge-tts) ile MP3 üret
             comm = _edge_tts_lib.Communicate(clean_txt, voice=voice_name, rate='+0%')
-            await comm.save(tmp_mp3)
+            await asyncio.wait_for(comm.save(tmp_mp3), timeout=25.0)
             if not os.path.exists(tmp_mp3) or os.path.getsize(tmp_mp3) < 200:
                 raise RuntimeError("TTS ses dosyası boş oluştu")
+            VOICE_LAST_DEBUG["mp3_bytes"] = os.path.getsize(tmp_mp3)
 
-            # 2) MP3 -> 48kHz stereo Ogg/Opus dönüştür (imageio-ffmpeg'de libopus yoksa native opus devreye girer)
-            ffmpeg_exe = _imageio_ffmpeg_lib.get_ffmpeg_exe()
-            enc_ok, enc_info = await _encode_mp3_to_ogg_opus(tmp_mp3, tmp_ogg, ffmpeg_exe)
+            # 2) Öncelik: PyAV gömülü gerçek Xiph libopus -> doğrudan 20ms Opus paketleri (0 subprocess, 0 ses kesilmesi!)
+            source = None
+            enc_info = ''
+            if _pyav_lib is not None:
+                opus_packets = await asyncio.to_thread(_encode_mp3_to_opus_packets_pyav, tmp_mp3)
+                if len(opus_packets) > 12:
+                    source = _make_preencoded_opus_source(opus_packets)
+                    enc_info = f"pyav_libopus({len(opus_packets)}pkts)"
+                    VOICE_LAST_DEBUG["packets"] = len(opus_packets)
+
+            if source is None and _imageio_ffmpeg_lib is not None:
+                ffmpeg_exe = _imageio_ffmpeg_lib.get_ffmpeg_exe()
+                enc_ok, f_info = await _encode_mp3_to_ogg_opus(tmp_mp3, tmp_ogg, ffmpeg_exe)
+                if enc_ok:
+                    source = _discord_voice_lib.FFmpegOpusAudio(tmp_ogg, executable=ffmpeg_exe, codec='copy')
+                    enc_info = f"ffmpeg_{f_info}"
+                else:
+                    source = _discord_voice_lib.FFmpegPCMAudio(tmp_mp3, executable=ffmpeg_exe)
+                    enc_info = "ffmpeg_pcm"
+
+            if source is None:
+                raise RuntimeError("Uygun Opus kodlayıcı bulunamadı (av / imageio-ffmpeg)")
+            VOICE_LAST_DEBUG["encoder"] = enc_info
 
             # 3) Hedef ses kanalını bul ve bağlan
             ch = _voice_helper_client.get_channel(int(channel_id))
@@ -5112,19 +5240,6 @@ async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str, 
                         pass
                 vc = await ch.connect(timeout=20.0, reconnect=False, self_deaf=True)
 
-            # 4) Ogg/Opus varsa codec='copy' ile sıfır re-encode oynat; yoksa FFmpegPCMAudio fallback
-            if enc_ok:
-                source = _discord_voice_lib.FFmpegOpusAudio(
-                    tmp_ogg,
-                    executable=ffmpeg_exe,
-                    codec='copy',
-                )
-            else:
-                source = _discord_voice_lib.FFmpegPCMAudio(
-                    tmp_mp3,
-                    executable=ffmpeg_exe,
-                )
-
             loop = asyncio.get_running_loop()
             done_ev = asyncio.Event()
             play_err_box = []
@@ -5135,7 +5250,9 @@ async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str, 
                     logging.warning(f"[VoiceTTS] Playback err: {err}")
                 loop.call_soon_threadsafe(done_ev.set)
 
-            await asyncio.sleep(0.6)
+            # DAVE E2EE MLS anahtar anlaşması için 1.2 sn bekle
+            await asyncio.sleep(1.2)
+            VOICE_LAST_DEBUG["status"] = "playing"
             t_start = time.time()
             vc.play(source, after=_after_play)
             logging.info(f"🎙️ [VoiceTTS] Oynatılıyor (vc={channel_id}, voice={voice_name}, enc={enc_info}, len={len(clean_txt)})")
@@ -5144,7 +5261,9 @@ async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str, 
             except asyncio.TimeoutError:
                 if vc.is_playing():
                     vc.stop()
-            elapsed = time.time() - t_start
+            elapsed = round(time.time() - t_start, 2)
+            VOICE_LAST_DEBUG["elapsed"] = elapsed
+            VOICE_LAST_DEBUG["status"] = "done"
             logging.info(f"🎙️ [VoiceTTS] Bitti (vc={channel_id}, süre={elapsed:.1f}s)")
             if play_err_box:
                 err_to_report = f"Ses oynatma hatası: {play_err_box[0][:180]}"
@@ -5152,11 +5271,14 @@ async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str, 
                 err_to_report = f"Ses dosyası anında kesildi ({elapsed:.2f}s, enc={enc_info})"
             await asyncio.sleep(0.5)
         except asyncio.CancelledError:
+            VOICE_LAST_DEBUG["status"] = "cancelled"
             if vc and vc.is_playing():
                 vc.stop()
             raise
         except Exception as e:
             err_to_report = f"Ses hatası: {str(e)[:200]}"
+            VOICE_LAST_DEBUG["status"] = "error"
+            VOICE_LAST_DEBUG["error"] = err_to_report
             logging.error(f"[VoiceTTS] Runner hatası (vc={channel_id}): {e}")
         finally:
             if vc and vc.is_connected():
