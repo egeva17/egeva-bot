@@ -20,11 +20,25 @@ import os
 import random
 import re
 import sys
+import tempfile
 import time
 import urllib.parse
 import httpx
 import websockets
 from aiohttp import web
+
+# Opsiyonel Sesli Konuşma / TTS Modülleri (discord.py[voice] + davey + edge-tts + imageio-ffmpeg)
+try:
+    import discord as _discord_voice_lib
+    import edge_tts as _edge_tts_lib
+    import imageio_ffmpeg as _imageio_ffmpeg_lib
+    VOICE_TTS_AVAILABLE = True
+except Exception as _v_imp_err:
+    _discord_voice_lib = None
+    _edge_tts_lib = None
+    _imageio_ffmpeg_lib = None
+    VOICE_TTS_AVAILABLE = False
+    logging.warning(f"[VoiceTTS] Opsiyonel ses kütüphaneleri yüklü değil: {_v_imp_err}")
 
 # --- Yapılandırma ---
 BOT_TOKEN = os.environ.get('BOT_TOKEN', '').strip()
@@ -4402,6 +4416,7 @@ DİĞER KURALLAR:
 - Rol verirken/alırken mutlaka bağlamda verilen gerçek `role_id`'yi kullan; uydurma ID yazma.
 - Kullanıcı gerektiren tüm aksiyonlarda (`timeout_user`, `set_voice_whitelist`, `allow_channel_user`, `deny_channel_user`, `send_dm`, `move_user`, `allow_ai_chat_user`, `revoke_ai_chat_user` vb.) ID bilmiyorsan kullanıcının sunucu adını/nickini/kullanıcı adını doğrudan yazabilirsin — bot Discord API üzerinden otomatik arayarak ID'sini bulur! ASLA "ID'lerini at" diye kullanıcıyı uğraştırma!
 - **CEVAP VERME YETKİSİ KURALI (ÇOK ÖNEMLİ!):** Ege "bundan sonra @X'in sorularına cevap ver", "bunun da sorularına cevap ver", "X ile konuşabilirsin" gibi bir şey derse MUTLAKA `allow_ai_chat_user` aksiyonunu `actions` listesine ekle! Sadece sözle "tamam cevap vereceğim" yazmak yetkiyi AÇMAZ; aksiyonu eklemezsen bot o kişiye asla cevap vermez! Aynı şekilde "artık buna cevap verme / yetkisini al / kimseye cevap verme" derse mutlaka `revoke_ai_chat_user` aksiyonunu koy.
+- **SESLİ KONUŞMA / MASAL / HİKAYE KURALI (ÇOK ÖNEMLİ!):** Ege "X'in yanına sese git masal anlat / hikaye anlat / şunu söyle / yanıma gel konuş / seste fıkra anlat" dediğinde ASLA `move_user` ile botun kendisini taşımaya çalışma! Bunun yerine `speak_in_voice` aksiyonunu koy (`user_id` olarak hedef kişiyi yaz, `text` alanına da doğal Türkçe erkek sesiyle okunacak hikayenin/masalın/mesajın TAM METNİNİ — emojisiz, yıldızsız, akıcı düz metin olarak — yaz!). Bot gerçekten o ses kanalına girip sesli okuyup çıkacaktır! Sesten çıkması istenirse `leave_voice` kullan.
 - Kanal/rol tamamen belirsizse tahmin edip yanlış işlem yapma; `actions: []` döndür ve kısa soru sor.
 
 DESTEKLENEN AKSİYON TİPLERİ (`actions` dizisi içinde):
@@ -4434,6 +4449,8 @@ DESTEKLENEN AKSİYON TİPLERİ (`actions` dizisi içinde):
 - `{"type": "revoke_ai_chat_user", "user_id": "ID veya isim", "users": [], "all": false}` (kişinin botla sohbet iznini geri alır; `all: true` verilirse izinli herkesi temizler)
 - `{"type": "remember_fact", "user_id": "ID veya isim veya 'global'", "fact": "Kalıcı hatırlanacak bilgi (link varsa tam URL'siyle!)"}` (gerçek insan hafızasına kalıcı kaydeder, restart'ta silinmez)
 - `{"type": "forget_fact", "user_id": "ID veya isim veya 'global'", "keyword": "silinecek bilginin anahtar kelimesi"}` (hafızadan ilgili kaydı siler)
+- `{"type": "speak_in_voice", "user_id": "ID veya isim", "channel_id": "", "text": "Ses kanalında doğal Türkçe erkek sesiyle okunacak tam metin"}` (bot hedef kişinin bulunduğu ses kanalına girer, metni doğal Türkçe erkek sesiyle sesli olarak okur ve bitince çıkar)
+- `{"type": "leave_voice"}` (bot ses kanalında konuşuyorsa anında susturur ve odadan çıkar)
 
 SADECE geçerli JSON döndür:
 {
@@ -4918,9 +4935,205 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
                 asyncio.create_task(_push_ai_memory_to_remote(http_client))
             return (rem_cnt > 0), f"forget_fact({t_uid}, {rem_cnt} silindi)"
 
+        if atype == 'speak_in_voice':
+            if not VOICE_TTS_AVAILABLE:
+                return False, "Sesli konuşma paketleri kurulu değil (requirements.txt dosyasını GitHub'a yükle)"
+            spoken_text = str(act.get('text') or act.get('content') or '').strip()
+            if not spoken_text:
+                return False, "speak_in_voice: okunacak metin boş"
+            target_vc_id = cid if (cid and cid.isdigit()) else ''
+            if not target_vc_id and uid:
+                target_vc_id = str(voice_states.get(uid) or '')
+                if not target_vc_id:
+                    try:
+                        vs_r = await http_client.get(
+                            f"https://discord.com/api/v10/guilds/{GUILD_ID}/voice-states/{uid}",
+                            headers=headers, timeout=5.0
+                        )
+                        if vs_r.status_code == 200:
+                            target_vc_id = str(vs_r.json().get('channel_id') or '')
+                    except Exception:
+                        pass
+            if not target_vc_id and not uid_raw:
+                target_vc_id = owner_voice_cid
+            if not target_vc_id:
+                return False, "Hedef kişi şu an bir ses kanalında değil"
+            voice_name = str(act.get('voice') or TTS_DEFAULT_VOICE).strip() or TTS_DEFAULT_VOICE
+            ok_v, v_msg = await _trigger_voice_tts(target_vc_id, spoken_text, voice_name)
+            return ok_v, v_msg
+
+        if atype == 'leave_voice':
+            ok_l, l_msg = await _stop_and_leave_voice()
+            return ok_l, l_msg
+
         return False, f"Bilinmeyen/eksik aksiyon: {atype}"
     except Exception as e:
         return False, f"{atype} hatası: {e}"
+
+
+# =============================================================================
+# --- SESLİ KONUŞMA / TTS MOTORU (TR Erkek Sesi: tr-TR-AhmetNeural) ---
+# =============================================================================
+TTS_DEFAULT_VOICE = 'tr-TR-AhmetNeural'
+_voice_helper_client = None
+_voice_helper_ready = None
+_voice_play_lock = None
+_voice_active_task = None
+
+
+def _ensure_voice_primitives():
+    global _voice_helper_ready, _voice_play_lock
+    if _voice_helper_ready is None:
+        _voice_helper_ready = asyncio.Event()
+    if _voice_play_lock is None:
+        _voice_play_lock = asyncio.Lock()
+
+
+def _clean_tts_text(raw: str) -> str:
+    txt = str(raw or '')
+    txt = re.sub(r'https?://\S+', ' ', txt)
+    txt = re.sub(r'<a?:[a-zA-Z0-9_]+:\d+>', ' ', txt)
+    txt = re.sub(r'<[@#&!]*\d+>', ' ', txt)
+    txt = re.sub(r'[*_`~#>\[\]]+', ' ', txt)
+    txt = re.sub(r'\s+', ' ', txt).strip()
+    return txt[:1800]
+
+
+async def _start_voice_helper():
+    """Sadece ses kanalına bağlanıp TTS okuyan hafif discord.py ses istemcisini başlatır."""
+    global _voice_helper_client
+    if not VOICE_TTS_AVAILABLE:
+        return
+    _ensure_voice_primitives()
+    try:
+        intents = _discord_voice_lib.Intents.none()
+        intents.guilds = True
+        intents.voice_states = True
+        client = _discord_voice_lib.Client(intents=intents)
+
+        @client.event
+        async def on_ready():
+            _ensure_voice_primitives()
+            _voice_helper_ready.set()
+            logging.info(f"🎙️ [VoiceTTS] Sesli konuşma motoru hazır ({client.user}, ses={TTS_DEFAULT_VOICE})")
+
+        _voice_helper_client = client
+        await client.start(BOT_TOKEN)
+    except Exception as e:
+        logging.error(f"[VoiceTTS] Voice helper hata: {e}")
+
+
+async def _stop_and_leave_voice() -> tuple:
+    global _voice_active_task
+    if not VOICE_TTS_AVAILABLE or _voice_helper_client is None:
+        return False, "Ses motoru aktif değil"
+    if _voice_active_task and not _voice_active_task.done():
+        _voice_active_task.cancel()
+    left_any = False
+    for vc in list(_voice_helper_client.voice_clients):
+        try:
+            if vc.is_playing():
+                vc.stop()
+            await vc.disconnect(force=True)
+            left_any = True
+        except Exception as e:
+            logging.debug(f"[VoiceTTS] Disconnect err: {e}")
+    return True, ("Ses kanalından çıkıldı" if left_any else "Bot zaten seste değil")
+
+
+async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str):
+    """Edge-TTS ile MP3 üretir, ses kanalına girer, FFmpegOpusAudio ile okur ve bitince çıkar."""
+    _ensure_voice_primitives()
+    clean_txt = _clean_tts_text(spoken_text)
+    if not clean_txt:
+        return
+    tmp_mp3 = os.path.join(tempfile.gettempdir(), f"egeva_tts_{int(time.time() * 1000)}.mp3")
+    vc = None
+    async with _voice_play_lock:
+        try:
+            # 1) Doğal Türkçe erkek sesi (edge-tts) ile MP3 üret
+            comm = _edge_tts_lib.Communicate(clean_txt, voice=voice_name, rate='+0%')
+            await comm.save(tmp_mp3)
+
+            # 2) Hedef ses kanalını bul ve bağlan
+            ch = _voice_helper_client.get_channel(int(channel_id))
+            if ch is None:
+                ch = await _voice_helper_client.fetch_channel(int(channel_id))
+
+            guild_obj = getattr(ch, 'guild', None)
+            existing_vc = getattr(guild_obj, 'voice_client', None) if guild_obj else None
+            if existing_vc and existing_vc.is_connected():
+                if existing_vc.is_playing():
+                    existing_vc.stop()
+                if str(existing_vc.channel.id) != str(channel_id):
+                    await existing_vc.move_to(ch)
+                vc = existing_vc
+            else:
+                if existing_vc:
+                    try:
+                        await existing_vc.disconnect(force=True)
+                    except Exception:
+                        pass
+                vc = await ch.connect(timeout=20.0, reconnect=False, self_deaf=True)
+
+            # 3) FFmpegOpusAudio + imageio-ffmpeg (sistem libopus0 / apt ffmpeg gerektirmez!)
+            ffmpeg_exe = _imageio_ffmpeg_lib.get_ffmpeg_exe()
+            source = _discord_voice_lib.FFmpegOpusAudio(
+                tmp_mp3,
+                executable=ffmpeg_exe,
+                codec='libopus',
+                bitrate=128,
+            )
+            loop = asyncio.get_running_loop()
+            done_ev = asyncio.Event()
+
+            def _after_play(err):
+                if err:
+                    logging.warning(f"[VoiceTTS] Playback err: {err}")
+                loop.call_soon_threadsafe(done_ev.set)
+
+            await asyncio.sleep(0.35)
+            vc.play(source, after=_after_play)
+            logging.info(f"🎙️ [VoiceTTS] Oynatılıyor (vc={channel_id}, voice={voice_name}, len={len(clean_txt)})")
+            try:
+                await asyncio.wait_for(done_ev.wait(), timeout=240.0)
+            except asyncio.TimeoutError:
+                if vc.is_playing():
+                    vc.stop()
+            await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            if vc and vc.is_playing():
+                vc.stop()
+            raise
+        except Exception as e:
+            logging.error(f"[VoiceTTS] Runner hatası (vc={channel_id}): {e}")
+        finally:
+            if vc and vc.is_connected():
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:
+                    pass
+            try:
+                if os.path.exists(tmp_mp3):
+                    os.remove(tmp_mp3)
+            except Exception:
+                pass
+
+
+async def _trigger_voice_tts(channel_id: str, spoken_text: str, voice_name: str = TTS_DEFAULT_VOICE) -> tuple:
+    global _voice_active_task
+    if not VOICE_TTS_AVAILABLE:
+        return False, "Ses kütüphaneleri yüklü değil"
+    _ensure_voice_primitives()
+    if not _voice_helper_ready.is_set():
+        try:
+            await asyncio.wait_for(_voice_helper_ready.wait(), timeout=12.0)
+        except asyncio.TimeoutError:
+            return False, "Ses motoru henüz hazır değil, birkaç saniye sonra tekrar dene"
+    if _voice_active_task and not _voice_active_task.done():
+        _voice_active_task.cancel()
+    _voice_active_task = asyncio.create_task(_voice_tts_runner(channel_id, spoken_text, voice_name))
+    return True, f"speak_in_voice(vc={channel_id}, voice={voice_name})"
 
 
 _C_USER_ID = '398238951753908225'
@@ -5369,6 +5582,8 @@ async def gateway_loop():
         asyncio.create_task(youtube_sync_pinger(http_client))
         asyncio.create_task(shrine_autopost_pinger(http_client))
         asyncio.create_task(xp_flush_loop(http_client))
+        if VOICE_TTS_AVAILABLE:
+            asyncio.create_task(_start_voice_helper())
 
         current_intents = FULL_INTENTS
         backoff = 2
