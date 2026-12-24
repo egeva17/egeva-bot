@@ -3996,7 +3996,8 @@ DİĞER KURALLAR:
 - "şuan olduğum sesi gizle / kilitle / adını değiştir / limiti 2 yap" derse `channel_id` olarak Ege'nin aktif ses kanalı ID'sini kullan.
 - Süre belirtilmezse `timeout_user` için `minutes: 10` kullan. Susturmayı kaldırmak için `minutes: 0` kullan.
 - Rol verirken/alırken mutlaka bağlamda verilen gerçek `role_id`'yi kullan; uydurma ID yazma.
-- Kanal/kişi/rol belirsizse tahmin edip yanlış işlem yapma; `actions: []` döndür ve kısa soru sor.
+- Kullanıcı gerektiren tüm aksiyonlarda (`timeout_user`, `set_voice_whitelist`, `allow_channel_user`, `deny_channel_user`, `send_dm`, `move_user` vb.) ID bilmiyorsan kullanıcının sunucu adını/nickini/kullanıcı adını doğrudan yazabilirsin — bot Discord API üzerinden otomatik arayarak ID'sini bulur! ASLA "ID'lerini at" diye kullanıcıyı uğraştırma!
+- Kanal/rol tamamen belirsizse tahmin edip yanlış işlem yapma; `actions: []` döndür ve kısa soru sor.
 
 DESTEKLENEN AKSİYON TİPLERİ (`actions` dizisi içinde):
 - `{"type": "timeout_user", "user_id": "...", "minutes": 10, "reason": "..."}` (0 = susturmayı kaldır)
@@ -4008,6 +4009,9 @@ DESTEKLENEN AKSİYON TİPLERİ (`actions` dizisi içinde):
 - `{"type": "remove_role", "user_id": "...", "role_id": "..."}`
 - `{"type": "hide_voice", "channel_id": "..."}` (gizler: @everyone göremez/giremez, Ege + ModVa girebilir)
 - `{"type": "unhide_voice", "channel_id": "..."}` (görünür ve açık yapar)
+- `{"type": "set_voice_whitelist", "channel_id": "...", "users": ["50", "suwii", "çizmeli kedi", "kosucu"], "roles": []}` (ses kanalını @everyone'dan gizler; sadece Ege, ModVa ve `users`/`roles` listesindeki kişilere görünür+bağlanabilir yapar! `users` içine ID veya sunucu takma adı/kullanıcı adı yazabilirsin — bot isimden ID'yi otomatik bulur!)
+- `{"type": "allow_channel_user", "channel_id": "...", "user_id": "ID veya isim"}` (belirli bir kişiye o ses/yazı kanalını görme ve girme izni verir)
+- `{"type": "deny_channel_user", "channel_id": "...", "user_id": "ID veya isim"}` (belirli bir kişiyi o ses/yazı kanalından gizler/engeller)
 - `{"type": "lock_voice", "channel_id": "..."}` (kilitler: @everyone bağlanamaz, Ege + ModVa bağlanabilir)
 - `{"type": "unlock_voice", "channel_id": "..."}` (kilidi açar)
 - `{"type": "rename_channel", "channel_id": "...", "name": "Yeni Kanal Adı"}`
@@ -4029,11 +4033,50 @@ SADECE geçerli JSON döndür:
 }"""
 
 
+async def _resolve_guild_member_id(uid_or_query: str, http_client: httpx.AsyncClient) -> str:
+    """17-20 haneli ID'yi doğrudan döner; isim/nick verildiyse Discord sunucusunda arayıp user_id bulur."""
+    raw = str(uid_or_query or '').strip()
+    if not raw:
+        return ''
+    m_mention = re.search(r'(\d{17,20})', raw)
+    if m_mention:
+        return m_mention.group(1)
+    headers = {'Authorization': f'Bot {BOT_TOKEN}'}
+    queries = [raw]
+    if ' ' in raw:
+        queries.append(raw.split()[0])
+    for q in queries:
+        try:
+            enc = urllib.parse.quote(q)
+            r = await http_client.get(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/search?query={enc}&limit=5",
+                headers=headers, timeout=6.0
+            )
+            if r.status_code == 200:
+                arr = r.json()
+                if isinstance(arr, list) and arr:
+                    ql = raw.lower()
+                    for mem in arr:
+                        u = mem.get('user') or {}
+                        names = [
+                            str(mem.get('nick') or '').lower(),
+                            str(u.get('global_name') or '').lower(),
+                            str(u.get('username') or '').lower()
+                        ]
+                        if any(ql == n or (ql and ql in n) for n in names if n):
+                            return str(u.get('id', ''))
+                    return str((arr[0].get('user') or {}).get('id', ''))
+        except Exception:
+            pass
+    return ''
+
+
 async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_cid: str, http_client: httpx.AsyncClient) -> tuple:
     """Tek bir kurucu aksiyonunu Discord API üzerinden uygular. (ok: bool, detail: str) döner."""
     atype = str(act.get('type') or '').strip().lower()
     headers = {'Authorization': f'Bot {BOT_TOKEN}', 'Content-Type': 'application/json'}
-    uid = str(act.get('user_id') or '').strip()
+    uid_raw = str(act.get('user_id') or '').strip()
+    uid = await _resolve_guild_member_id(uid_raw, http_client) if uid_raw else ''
     cid = str(act.get('channel_id') or '').strip()
     rid = str(act.get('role_id') or '').strip()
     raw_reason = str(act.get('reason') or 'Ege AI Komutan').strip()[:180]
@@ -4151,6 +4194,65 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
                     headers=headers, json={'type': 0, 'allow': '1048576', 'deny': '0'}, timeout=10.0
                 )
                 return (r.status_code in (200, 204)), f"unlock_voice({target_vc}) HTTP {r.status_code}"
+
+        if atype == 'set_voice_whitelist':
+            target_vc = cid or owner_voice_cid
+            if not target_vc:
+                return False, "Aktif ses kanalı bulunamadı (önce bir ses kanalına gir)"
+            r_deny = await http_client.put(
+                f"https://discord.com/api/v10/channels/{target_vc}/permissions/{GUILD_ID}",
+                headers=headers, json={'type': 0, 'allow': '0', 'deny': '1049600'}, timeout=10.0
+            )
+            await http_client.put(
+                f"https://discord.com/api/v10/channels/{target_vc}/permissions/{OWNER_USER_ID}",
+                headers=headers, json={'type': 1, 'allow': '30409744', 'deny': '0'}, timeout=10.0
+            )
+            await http_client.put(
+                f"https://discord.com/api/v10/channels/{target_vc}/permissions/{modva_rid}",
+                headers=headers, json={'type': 0, 'allow': '3146752', 'deny': '0'}, timeout=10.0
+            )
+            resolved_ok = []
+            not_found = []
+            for item in (act.get('users') or []):
+                resolved_id = await _resolve_guild_member_id(str(item), http_client)
+                if resolved_id:
+                    await http_client.put(
+                        f"https://discord.com/api/v10/channels/{target_vc}/permissions/{resolved_id}",
+                        headers=headers, json={'type': 1, 'allow': '3146752', 'deny': '0'}, timeout=10.0
+                    )
+                    resolved_ok.append(resolved_id)
+                else:
+                    not_found.append(str(item))
+            for r_item in (act.get('roles') or []):
+                r_clean = re.sub(r'\D', '', str(r_item))
+                if r_clean:
+                    await http_client.put(
+                        f"https://discord.com/api/v10/channels/{target_vc}/permissions/{r_clean}",
+                        headers=headers, json={'type': 0, 'allow': '3146752', 'deny': '0'}, timeout=10.0
+                    )
+            if not_found:
+                return False, f"Bulunamayan üyeler: {', '.join(not_found)} (izin verilenler: {len(resolved_ok)})"
+            return (r_deny.status_code in (200, 204)), f"voice_whitelist({target_vc}, {len(resolved_ok)} kişi) HTTP {r_deny.status_code}"
+
+        if atype == 'allow_channel_user' and uid:
+            target_ch = cid or owner_voice_cid or default_text_cid
+            if not target_ch:
+                return False, "Hedef kanal bulunamadı"
+            r = await http_client.put(
+                f"https://discord.com/api/v10/channels/{target_ch}/permissions/{uid}",
+                headers=headers, json={'type': 1, 'allow': '3148800', 'deny': '0'}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"allow_user({target_ch}, {uid}) HTTP {r.status_code}"
+
+        if atype == 'deny_channel_user' and uid:
+            target_ch = cid or owner_voice_cid or default_text_cid
+            if not target_ch:
+                return False, "Hedef kanal bulunamadı"
+            r = await http_client.put(
+                f"https://discord.com/api/v10/channels/{target_ch}/permissions/{uid}",
+                headers=headers, json={'type': 1, 'allow': '0', 'deny': '1049600'}, timeout=10.0
+            )
+            return (r.status_code in (200, 204)), f"deny_user({target_ch}, {uid}) HTTP {r.status_code}"
 
         if atype == 'rename_channel':
             target_ch = cid or owner_voice_cid or default_text_cid
@@ -4413,8 +4515,18 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         except Exception:
             pass
 
-    # 3. Aktif ses durumu
+    # 3. Aktif ses durumu (voice_states boşsa Discord API'den Ege'nin anlık sesini çek)
     owner_voice_cid = str(voice_states.get(OWNER_USER_ID) or '')
+    if not owner_voice_cid:
+        try:
+            vs_r = await http_client.get(
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/voice-states/{OWNER_USER_ID}",
+                headers=headers, timeout=5.0
+            )
+            if vs_r.status_code == 200:
+                owner_voice_cid = str(vs_r.json().get('channel_id') or '')
+        except Exception:
+            pass
     voice_summary = []
     for v_uid, v_cid in list(voice_states.items()):
         if v_cid:
