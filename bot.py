@@ -3975,15 +3975,22 @@ async def handle_p100_submission(msg: dict, http_client: httpx.AsyncClient):
 # --- KURUCUYA ÖZEL AI KOMUTAN (SADECE OWNER_USER_ID = 982357125672095774) ---
 # =============================================================================
 
+owner_cmd_memory = defaultdict(lambda: deque(maxlen=6))
+
 OWNER_COMMANDER_SYSTEM_PROMPT = """Sen Ege'nin (Ege Eren / @egeva, ID: 982357125672095774) Discord sunucusundaki özel yapay zeka asistanı ve yetkili komutanısın.
 Sadece Ege seni etiketlediğinde veya senin mesajına yanıt verdiğinde çalışırsın.
 
 GÖREVİN:
-1. Kanaldaki son mesaj geçmişini, yanıtlanan mesajı, etiketlenen kişileri, ses kanallarını ve rolleri okuyarak Ege'nin isteğini tam anla.
-2. Ege sohbet/soru soruyorsa (ör. "bu ne diyo", "özetle", "kim haklı", genel bir soru) akıllı, samimi, kısa ve net Türkçe cevap ver (`actions: []`).
+1. Kanaldaki son mesaj geçmişini, yanıtlanan mesajı, etiketlenen kişileri, onların sunucu profili/rolleri/mesajlarını, ses kanallarını ve rolleri okuyarak Ege'nin isteğini tam anla.
+2. Ege sohbet/soru/analiz/rapor/özet istiyorsa (ör. "bu nasıl biri detaylı analiz et", "özetle", "kim haklı", genel bir soru) tüm gerçek verilere (roller, katılım tarihi, geçmiş mesajlar, bağlam) dayanarak akıllı, samimi, doğrudan ve eksiksiz Türkçe cevap ver (`actions: []`).
 3. Ege bir sunucu işlemi istiyorsa (susturma, isim değiştirme, rol verme/alma, ses gizleme/kilitleme, sesten atma/taşıma, mesaj silme, yavaş mod, kanal yeniden adlandırma, rol rengi değiştirme, başka kanala mesaj atma vb.) uygun `actions` listesini doldur ve kısa doğal bir onay cevabı yaz.
 
-KURALLAR:
+EN KRİTİK KURAL (ASLA OYALAMA / ERTELEME YOK!):
+- Sen TEK SEFERLİK cevap veren bir botsun; bu mesajdan sonra arka planda çalışıp ikinci bir mesaj ATAMAZSIN!
+- BU YÜZDEN ASLA "inceliyorum", "hazırlıyorum", "bekle hemen getiriyorum", "hemen sunuyorum", "raporu sunmamı ister misiniz?" gibi içi boş oyalayıcı cevaplar YAZMA!
+- Analiz, rapor, özet, yorum veya bilgi istendiğinde cevabın TAMAMINI doğrudan bu yanıtın `reply` alanına maddeler halinde eksiksiz yaz. Veri sınırlıysa bile eldeki tüm gerçek bilgileri (roller, katılım tarihi, son mesajları, sohbet tarzı) kullanarak doğrudan sonucu sun!
+
+DİĞER KURALLAR:
 - Asla Ege'ye (982357125672095774) veya botun kendisine (1492202181145923694) susturma/kick/ban/rol silme işlemi koyma.
 - "bunu sustur", "şunun adını X yap" gibi ifadelerde hedef kişiyi şu sırayla bul: (1) Ege'nin mesajında etiketlediği kişi (bot hariç), (2) Ege'nin yanıtladığı mesajın sahibi, (3) Son mesaj geçmişindeki bağlamdaki kişi.
 - "şuan olduğum sesi gizle / kilitle / adını değiştir / limiti 2 yap" derse `channel_id` olarak Ege'nin aktif ses kanalı ID'sini kullan.
@@ -4013,6 +4020,7 @@ DESTEKLENEN AKSİYON TİPLERİ (`actions` dizisi içinde):
 - `{"type": "slowmode", "channel_id": "...", "seconds": 10}` (0 = kapat)
 - `{"type": "update_role_color", "role_id": "...", "color_hex": "#FF0000"}`
 - `{"type": "send_channel_message", "channel_id": "...", "content": "...", "reply_to_message_id": ""}`
+- `{"type": "send_dm", "user_id": "...", "content": "..."}` (hedef kullanıcıya bottan özel DM gönderir)
 
 SADECE geçerli JSON döndür:
 {
@@ -4257,6 +4265,29 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
             )
             return (r.status_code in (200, 201)), f"send_msg({target_ch}) HTTP {r.status_code}"
 
+        if atype == 'send_dm' and uid:
+            if uid == APPLICATION_ID:
+                return False, "Botun kendisine DM atılamaz"
+            msg_txt = str(act.get('content') or '').strip()[:1900]
+            if not msg_txt:
+                return False, "DM mesajı boş"
+            dm_open = await http_client.post(
+                "https://discord.com/api/v10/users/@me/channels",
+                headers=headers, json={'recipient_id': uid}, timeout=10.0
+            )
+            if dm_open.status_code not in (200, 201):
+                return False, f"DM kanalı açılamadı (HTTP {dm_open.status_code})"
+            dm_cid = str(dm_open.json().get('id') or '')
+            if not dm_cid:
+                return False, "DM kanal ID alınamadı"
+            dm_send = await http_client.post(
+                f"https://discord.com/api/v10/channels/{dm_cid}/messages",
+                headers=headers, json={'content': msg_txt}, timeout=10.0
+            )
+            if dm_send.status_code == 403:
+                return False, "Kullanıcının DM'leri kapalı (HTTP 403)"
+            return (dm_send.status_code in (200, 201)), f"send_dm({uid}) HTTP {dm_send.status_code}"
+
         return False, f"Bilinmeyen/eksik aksiyon: {atype}"
     except Exception as e:
         return False, f"{atype} hatası: {e}"
@@ -4296,13 +4327,14 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
     except Exception:
         pass
 
-    # 1. Kanaldaki son 20 mesajı çek
+    # 1. Kanaldaki son 80 mesajı çek (son 30'unu akışta göster, tamamını hedef kişi analizi için tara)
+    all_hist = []
     history_lines = []
     try:
-        hr = await http_client.get(f"https://discord.com/api/v10/channels/{cid}/messages?limit=20", headers=headers, timeout=10.0)
+        hr = await http_client.get(f"https://discord.com/api/v10/channels/{cid}/messages?limit=80", headers=headers, timeout=10.0)
         if hr.status_code == 200:
-            hist = list(reversed(hr.json()))
-            for hm in hist:
+            all_hist = list(reversed(hr.json()))
+            for hm in all_hist[-30:]:
                 ha = hm.get('author') or {}
                 h_uid = str(ha.get('id', ''))
                 h_name = ha.get('global_name') or ha.get('username') or 'Kullanıcı'
@@ -4315,6 +4347,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
 
     # 2. Sunucu rolleri ve kanalları (kısa özet)
     roles_lines = []
+    roles_name_by_id = {}
     channels_lines = []
     try:
         rr, cr = await asyncio.gather(
@@ -4324,6 +4357,8 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         )
         if not isinstance(rr, Exception) and rr.status_code == 200:
             rlist = sorted(rr.json(), key=lambda x: x.get('position', 0), reverse=True)
+            for rl in rlist:
+                roles_name_by_id[str(rl.get('id', ''))] = str(rl.get('name', ''))
             for rl in rlist[:80]:
                 if rl.get('name') != '@everyone':
                     roles_lines.append(f"{rl.get('name')}={rl.get('id')}")
@@ -4335,6 +4370,49 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
     except Exception:
         pass
 
+    # 2b. Hedef kişilerin (etiketlenen veya yanıtlanan) detaylı sunucu profili + son mesajları
+    target_uids = []
+    for m_u in (msg.get('mentions') or []):
+        muid = str(m_u.get('id', ''))
+        if muid and muid not in (APPLICATION_ID, OWNER_USER_ID) and muid not in target_uids:
+            target_uids.append(muid)
+    if ref_msg:
+        r_uid = str((ref_msg.get('author') or {}).get('id', ''))
+        if r_uid and r_uid not in (APPLICATION_ID, OWNER_USER_ID) and r_uid not in target_uids:
+            target_uids.append(r_uid)
+    # Eğer takip mesajıysa (ör. "sun artık") önceki hafızadan etiketlenen ID'yi de kontrol et
+    if not target_uids and owner_cmd_memory[cid]:
+        prev_blob = " ".join(x.get('q', '') for x in owner_cmd_memory[cid])
+        for found_uid in re.findall(r'<@!?(\d{17,20})>', prev_blob):
+            if found_uid not in (APPLICATION_ID, OWNER_USER_ID) and found_uid not in target_uids:
+                target_uids.append(found_uid)
+
+    dossiers = []
+    for t_uid in target_uids[:2]:
+        try:
+            mr = await http_client.get(f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{t_uid}", headers=headers, timeout=6.0)
+            if mr.status_code == 200:
+                md = mr.json()
+                mu = md.get('user') or {}
+                m_roles = [roles_name_by_id.get(str(rid), str(rid)) for rid in (md.get('roles') or [])]
+                joined = str(md.get('joined_at') or '')[:10]
+                boost = str(md.get('premium_since') or '')[:10]
+                created_ms = (int(t_uid) >> 22) + 1420070400000
+                created_dt = datetime.datetime.fromtimestamp(created_ms / 1000.0, tz=datetime.timezone.utc).strftime('%Y-%m-%d')
+                u_msgs = [
+                    (hm.get('content') or '[ek dosya]').strip()[:180]
+                    for hm in all_hist
+                    if str((hm.get('author') or {}).get('id', '')) == t_uid and ((hm.get('content') or '').strip() or hm.get('attachments'))
+                ][-15:]
+                dossiers.append(
+                    f"Kişi: {mu.get('global_name') or mu.get('username')} (@{mu.get('username')}, nick={md.get('nick') or '-'}, id={t_uid})\n"
+                    f"  Hesap Açılış: {created_dt} | Sunucuya Katılım: {joined} | Boost: {boost or 'Yok'}\n"
+                    f"  Rolleri ({len(m_roles)}): {', '.join(m_roles[:25]) or 'Yok'}\n"
+                    f"  Bu kanaldaki son mesajları ({len(u_msgs)}): " + (" | ".join(u_msgs) if u_msgs else "Son 80 mesajda mesajı yok")
+                )
+        except Exception:
+            pass
+
     # 3. Aktif ses durumu
     owner_voice_cid = str(voice_states.get(OWNER_USER_ID) or '')
     voice_summary = []
@@ -4342,7 +4420,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         if v_cid:
             voice_summary.append(f"uid={v_uid}@vc={v_cid}")
 
-    # 4. Yanıtlanan mesaj ve etiketler
+    # 4. Yanıtlanan mesaj, hafıza ve etiketler
     ref_info = ""
     if ref_msg:
         ra = ref_msg.get('author') or {}
@@ -4352,6 +4430,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         for m in (msg.get('mentions') or [])
         if str(m.get('id', '')) != APPLICATION_ID
     )
+    mem_lines = [f"Ege: {it['q']}\nBot: {it['a']}" for it in owner_cmd_memory[cid]]
 
     user_prompt = (
         f"Şu Anki Metin Kanalı ID: {cid}\n"
@@ -4359,18 +4438,20 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         f"Aktif Sestekiler: {', '.join(voice_summary[:30]) or 'Kimse yok'}\n"
         f"Etiketlenen Kişiler (bot hariç): {mentions_info or 'Yok'}\n"
         f"{ref_info}\n\n"
-        f"--- KANALLAR ---\n" + ", ".join(channels_lines[:50]) + "\n\n"
-        f"--- ROLLER (Ad=ID) ---\n" + ", ".join(roles_lines) + "\n\n"
-        f"--- SON MESAJ GEÇMİŞİ ---\n" + "\n".join(history_lines) + "\n\n"
-        f"--- EGE'NİN KOMUTU ---\n{content}"
+        + (("--- HEDEF KİŞİ PROFİL & MESAJ DOSYASI ---\n" + "\n\n".join(dossiers) + "\n\n") if dossiers else "")
+        + (("--- EGE İLE SON KONUŞMA HAFIZASI ---\n" + "\n---\n".join(mem_lines) + "\n\n") if mem_lines else "")
+        + f"--- KANALLAR ---\n" + ", ".join(channels_lines[:50]) + "\n\n"
+        + f"--- ROLLER (Ad=ID) ---\n" + ", ".join(roles_lines) + "\n\n"
+        + f"--- SON MESAJ GEÇMİŞİ ---\n" + "\n".join(history_lines) + "\n\n"
+        + f"--- EGE'NİN KOMUTU ---\n{content}"
     )
 
     payload = {
         'systemInstruction': {'parts': [{'text': OWNER_COMMANDER_SYSTEM_PROMPT}]},
         'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
         'generationConfig': {
-            'temperature': 0.25,
-            'maxOutputTokens': 1024,
+            'temperature': 0.3,
+            'maxOutputTokens': 1800,
             'responseMimeType': 'application/json'
         }
     }
@@ -4428,6 +4509,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         reply_text = (reply_text + fail_str).strip() if reply_text else ("⚠️ İşlem yapılamadı: " + " | ".join(failed_notes))
 
     if reply_text:
+        owner_cmd_memory[cid].append({'q': content[:300], 'a': reply_text[:500]})
         await http_client.post(
             f"https://discord.com/api/v10/channels/{cid}/messages",
             headers=headers,
