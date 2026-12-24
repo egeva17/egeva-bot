@@ -3188,6 +3188,17 @@ class ResilientDiscordClient(httpx.AsyncClient):
     """Render paylasimli IP'den Discord 429 yediginde otomatik retry + egeva.tr temiz IP proxy fallback uygular."""
 
     async def request(self, method, url, *args, **kwargs):
+        # Discord X-Audit-Log-Reason başlığı ASCII olmalı (UTF-8 URL-encoded)
+        hdrs = kwargs.get("headers")
+        if isinstance(hdrs, dict):
+            fixed_hdrs = None
+            for hk, hv in hdrs.items():
+                if str(hk).lower() == "x-audit-log-reason" and isinstance(hv, str) and not hv.isascii():
+                    if fixed_hdrs is None:
+                        fixed_hdrs = dict(hdrs)
+                    fixed_hdrs[hk] = urllib.parse.quote(hv, safe=' ')
+            if fixed_hdrs is not None:
+                kwargs["headers"] = fixed_hdrs
         resp = await super().request(method, url, *args, **kwargs)
         url_str = str(url)
         if not url_str.startswith("https://discord.com/api/v10/"):
@@ -4017,7 +4028,8 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
     uid = str(act.get('user_id') or '').strip()
     cid = str(act.get('channel_id') or '').strip()
     rid = str(act.get('role_id') or '').strip()
-    reason = str(act.get('reason') or 'Ege AI Komutan').strip()[:180]
+    raw_reason = str(act.get('reason') or 'Ege AI Komutan').strip()[:180]
+    reason = urllib.parse.quote(raw_reason, safe=' ')
     modva_rid = '1579163935318212849'
 
     if uid in (OWNER_USER_ID, APPLICATION_ID) and atype in ('timeout_user', 'kick_user', 'ban_user', 'disconnect_voice', 'server_mute_voice', 'server_deafen_voice'):
