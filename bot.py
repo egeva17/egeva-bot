@@ -3977,17 +3977,37 @@ async def handle_p100_submission(msg: dict, http_client: httpx.AsyncClient):
 # =============================================================================
 
 owner_cmd_memory = defaultdict(lambda: deque(maxlen=6))
+guest_chat_memory = defaultdict(lambda: deque(maxlen=6))
 
-# Ege'nin sohbet/soru-cevap izni verdiği kullanıcılar (sadece sohbet, HİÇBİR yönetim yetkisi yok!)
+# Ege'nin sohbet/soru-cevap izni verdiği kullanıcılar + Kalıcı Uzun Süreli İnsan Hafızası (egeva.tr + yerel yedek)
+BOT_MEMORY_URL = os.environ.get('BOT_MEMORY_URL', 'https://egeva.tr/api/bot_memory.php')
 AI_ALLOWED_USERS_FILE = os.path.join(BASE_DIR, 'owner_ai_allowed_users.json')
+AI_MEMORY_FILE = os.path.join(BASE_DIR, 'owner_ai_memory.json')
 ai_guest_rate_tracker = defaultdict(deque)  # user_id -> deque[timestamps]
 ai_guest_limit_notice_ts = {}               # user_id -> last limit warning ts
 AI_GUEST_COOLDOWN_SEC = 8.0
 AI_GUEST_WINDOW_SEC = 600.0
 AI_GUEST_MAX_PER_WINDOW = 15
 
+_DEFAULT_ALLOWED_USERS = {
+    '398238951753908225': 'C',
+    '1485365548941578411': '50',
+}
+_DEFAULT_LONG_TERM_MEMORY = {
+    'global': [],
+    'users': {
+        '398238951753908225': {
+            'name': 'C (mehmeet)',
+            'facts': [
+                "En sevdiği GIF: https://klipy.com/gifs/cat-ai-28 (şeftali/elma yiyen turuncu yavru kedi GIF'i — en sevdiği gifi istediğinde birebir https://klipy.com/gifs/cat-ai-28 linkini gönder!)"
+            ],
+        }
+    }
+}
+
 
 def _load_ai_allowed_users() -> dict:
+    base = dict(_DEFAULT_ALLOWED_USERS)
     try:
         if os.path.exists(AI_ALLOWED_USERS_FILE):
             with open(AI_ALLOWED_USERS_FILE, 'r', encoding='utf-8') as f:
@@ -3996,7 +4016,39 @@ def _load_ai_allowed_users() -> dict:
                 return {str(k): str(v) for k, v in data.items() if str(k).isdigit()}
     except Exception as e:
         logging.warning(f"[OwnerCmd] ai_allowed_users load err: {e}")
-    return {}
+    return base
+
+
+def _load_ai_memory_local() -> dict:
+    base = {
+        'global': list(_DEFAULT_LONG_TERM_MEMORY['global']),
+        'users': {
+            k: {'name': v['name'], 'facts': list(v['facts'])}
+            for k, v in _DEFAULT_LONG_TERM_MEMORY['users'].items()
+        }
+    }
+    try:
+        if os.path.exists(AI_MEMORY_FILE):
+            with open(AI_MEMORY_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if isinstance(data.get('global'), list):
+                    base['global'] = [str(x).strip() for x in data['global'] if str(x).strip()][:80]
+                if isinstance(data.get('users'), dict):
+                    for uid, ent in data['users'].items():
+                        suid = str(uid)
+                        if suid.isdigit() and isinstance(ent, dict):
+                            base['users'][suid] = {
+                                'name': str(ent.get('name') or ''),
+                                'facts': [str(x).strip() for x in (ent.get('facts') or []) if str(x).strip()][:30]
+                            }
+    except Exception as e:
+        logging.warning(f"[OwnerCmd] ai_memory local load err: {e}")
+    return base
+
+
+ai_chat_allowed_users = _load_ai_allowed_users()
+ai_long_term_memory = _load_ai_memory_local()
 
 
 def _save_ai_allowed_users():
@@ -4005,9 +4057,181 @@ def _save_ai_allowed_users():
             json.dump(ai_chat_allowed_users, f, ensure_ascii=False, indent=2)
     except Exception as e:
         logging.warning(f"[OwnerCmd] ai_allowed_users save err: {e}")
+    _save_ai_memory_local()
 
 
-ai_chat_allowed_users = _load_ai_allowed_users()
+def _save_ai_memory_local():
+    try:
+        with open(AI_MEMORY_FILE, 'w', encoding='utf-8') as f:
+            json.dump({
+                'allowed_users': ai_chat_allowed_users,
+                'global': ai_long_term_memory.get('global', []),
+                'users': ai_long_term_memory.get('users', {}),
+            }, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.warning(f"[OwnerCmd] ai_memory local save err: {e}")
+
+
+async def _push_ai_memory_to_remote(http_client: httpx.AsyncClient):
+    """Hafıza + izin listesini egeva.tr sunucusuna kalıcı kaydeder (Render restart/deploy'da sıfırlanmaz!)."""
+    _save_ai_memory_local()
+    try:
+        payload = {
+            'data': {
+                'allowed_users': dict(ai_chat_allowed_users),
+                'global': list(ai_long_term_memory.get('global', []))[:80],
+                'users': dict(ai_long_term_memory.get('users', {})),
+            }
+        }
+        r = await http_client.post(
+            BOT_MEMORY_URL,
+            headers={'X-Bot-Proxy-Key': LEVELS_BOT_KEY, 'Content-Type': 'application/json'},
+            json=payload,
+            timeout=10.0
+        )
+        if r.status_code == 200:
+            logging.info("[AIMemory] Remote memory synced to egeva.tr")
+        else:
+            logging.warning(f"[AIMemory] Remote push HTTP {r.status_code}")
+    except Exception as e:
+        logging.warning(f"[AIMemory] Remote push err: {e}")
+
+
+async def _sync_ai_memory_from_remote(http_client: httpx.AsyncClient):
+    """Bot başlangıcında egeva.tr'deki kalıcı hafızayı ve izin listesini çeker."""
+    try:
+        r = await http_client.get(
+            BOT_MEMORY_URL,
+            headers={'X-Bot-Proxy-Key': LEVELS_BOT_KEY},
+            timeout=10.0
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict):
+                if isinstance(data.get('allowed_users'), dict):
+                    ai_chat_allowed_users.clear()
+                    for k, v in data['allowed_users'].items():
+                        if str(k).isdigit():
+                            ai_chat_allowed_users[str(k)] = str(v)
+                if isinstance(data.get('global'), list):
+                    ai_long_term_memory['global'] = [str(x).strip() for x in data['global'] if str(x).strip()][:80]
+                if isinstance(data.get('users'), dict):
+                    loaded_users = {}
+                    for k, ent in data['users'].items():
+                        if str(k).isdigit() and isinstance(ent, dict):
+                            loaded_users[str(k)] = {
+                                'name': str(ent.get('name') or ''),
+                                'facts': [str(x).strip() for x in (ent.get('facts') or []) if str(x).strip()][:30]
+                            }
+                    ai_long_term_memory['users'] = loaded_users
+                _save_ai_allowed_users()
+                logging.info(
+                    f"🧠 [AIMemory] Bulut hafıza yüklendi: {len(ai_chat_allowed_users)} izinli üye, "
+                    f"{len(ai_long_term_memory.get('global', []))} genel + {len(ai_long_term_memory.get('users', {}))} kişi hafızası."
+                )
+    except Exception as e:
+        logging.warning(f"[AIMemory] Remote sync err (yerel/varsayılan kullanılacak): {e}")
+
+
+def _add_ai_memory_fact(target_uid: str, fact: str, name: str = '') -> bool:
+    """Kalıcı hafızaya yeni bilgi ekler; aynı konudaki (ör. 'En sevdiği GIF:') eski bilgiyi otomatik günceller."""
+    clean_fact = re.sub(r'\s+', ' ', str(fact or '').strip())[:300]
+    if not clean_fact:
+        return False
+    low_fact = clean_fact.lower()
+    prefix = ''
+    if ':' in clean_fact and clean_fact.index(':') <= 32:
+        prefix = clean_fact[:clean_fact.index(':') + 1].strip().lower()
+
+    if target_uid == 'global':
+        glist = ai_long_term_memory.setdefault('global', [])
+        for i, old in enumerate(glist):
+            if old.lower() == low_fact:
+                return False
+            if prefix and old.lower().startswith(prefix):
+                glist[i] = clean_fact
+                return True
+        glist.append(clean_fact)
+        if len(glist) > 80:
+            del glist[:-80]
+        return True
+
+    suid = str(target_uid)
+    if not suid.isdigit():
+        return False
+    users_map = ai_long_term_memory.setdefault('users', {})
+    ent = users_map.setdefault(suid, {'name': str(name or ''), 'facts': []})
+    if name:
+        ent['name'] = str(name)[:80]
+    flist = ent.setdefault('facts', [])
+    for i, old in enumerate(flist):
+        if old.lower() == low_fact:
+            return False
+        if prefix and old.lower().startswith(prefix):
+            flist[i] = clean_fact
+            return True
+    flist.append(clean_fact)
+    if len(flist) > 30:
+        del flist[:-30]
+    return True
+
+
+def _remove_ai_memory_fact(target_uid: str, keyword: str) -> int:
+    """Anahtar kelimeye uyan hafıza kayıtlarını siler."""
+    kw = str(keyword or '').strip().lower()
+    if not kw:
+        return 0
+    if target_uid == 'global':
+        glist = ai_long_term_memory.get('global') or []
+        kept = [x for x in glist if kw not in x.lower()]
+        removed = len(glist) - len(kept)
+        ai_long_term_memory['global'] = kept
+        return removed
+    suid = str(target_uid)
+    ent = (ai_long_term_memory.get('users') or {}).get(suid)
+    if not ent:
+        return 0
+    flist = ent.get('facts') or []
+    kept = [x for x in flist if kw not in x.lower()]
+    removed = len(flist) - len(kept)
+    ent['facts'] = kept
+    return removed
+
+
+def _build_ai_memory_block(primary_uid: str, extra_uids: list, include_all_users: bool = False) -> str:
+    """Gerçek insan hafızası bağlam metnini oluşturur."""
+    lines = []
+    glist = ai_long_term_memory.get('global') or []
+    if glist:
+        lines.append("Genel Sunucu Hafızası:")
+        for gf in glist[-25:]:
+            lines.append(f"  - {gf}")
+
+    users_map = ai_long_term_memory.get('users') or {}
+    shown = set()
+    ordered_uids = []
+    for u in [primary_uid] + list(extra_uids or []):
+        su = str(u or '')
+        if su and su.isdigit() and su not in shown and su in users_map:
+            shown.add(su)
+            ordered_uids.append(su)
+    if include_all_users:
+        for su in users_map.keys():
+            if su not in shown:
+                shown.add(su)
+                ordered_uids.append(su)
+
+    for su in ordered_uids[:25]:
+        ent = users_map.get(su) or {}
+        facts = ent.get('facts') or []
+        if not facts:
+            continue
+        uname = ent.get('name') or ai_chat_allowed_users.get(su) or f"id={su}"
+        lines.append(f"Kişi Hafızası — {uname} (id={su}):")
+        for ftxt in facts[-20:]:
+            lines.append(f"  - {ftxt}")
+
+    return "\n".join(lines)
 
 _TR_ASCII_MAP = str.maketrans('çğıöşüÇĞİÖŞÜ', 'cgiosuCGIOSU')
 _GIF_TAG_RE = re.compile(r'\[GIF:\s*([^\]]+?)\]', re.IGNORECASE)
@@ -4132,12 +4356,24 @@ GUEST_AI_CHAT_SYSTEM_PROMPT = """Sen Ege'nin (Ege Eren / @egeva) Discord sunucus
 Şu an seninle konuşan kişi Ege DEĞİL; Ege'nin sana sadece sohbet ve soru-cevap izni verdiği bir sunucu üyesidir.
 
 KURALLAR:
-1. Kullanıcının sorusunu veya mesajını, kanaldaki son mesaj geçmişini de dikkate alarak samimi, zeki, doğal ve akıcı Türkçe ile doğrudan cevapla.
-2. KONU DIŞI DBD KARIŞTIRMA YASAĞI: Konu Dead by Daylight ile alakalı DEĞİLSE cevabına asla durduk yerde Dead by Daylight, jeneratör, skill check, kanca, katil, kurban, perk gibi oyun terimleri veya zorlama oyun benzetmeleri ekleme.
-3. ASLA OYALAMA YOK: Tek seferde tam cevabı ver; "bekle hazırlıyorum", "inceleyip döneceğim" gibi oyalayıcı ifadeler yazma.
-4. YAPAY HİTAP YOK: "Başkanım", "Komutanım", "Efendim" gibi robotik hitaplar kullanma; normal, samimi bir arkadaş gibi konuş.
-5. GIF ATMA KURALI: Kullanıcı GIF isterse ASLA kafandan tenor.com veya giphy.com linki UYDURMA (uydurma linkler 404 verir ve Discord'da açılmaz!). Bunun yerine cevabına `[GIF: ingilizce kisa arama]` etiketi koy (ör. `[GIF: cute cat]`, `[GIF: funny laugh]`, `[GIF: dance]`); bot bunu otomatik olarak gerçek, çalışan Tenor/Giphy GIF linkiyle değiştirir!
-6. YETKİ SINIRI (KESİN): Bu kullanıcının HİÇBİR sunucu yönetimi, moderasyon, susturma, kick, ban, rol verme/alma, isim değiştirme, ses kanalı gizleme/kilitleme, mesaj silme, DM gönderme veya başka birine izin verme yetkisi YOKTUR! Böyle bir şey isterse "Bu yetki sadece Ege'de var, ben sadece sohbet ve sorularına bakabiliyorum." tarzı kısa ve doğal şekilde reddet; asla yapmış gibi davranma."""
+1. Kullanıcının sorusunu veya mesajını, kanaldaki son mesaj geçmişini ve KALICI HAFIZA BANKASI'nı dikkate alarak gerçek bir insan arkadaş gibi samimi, zeki, doğal ve akıcı Türkçe ile doğrudan cevapla.
+2. GERÇEK İNSAN HAFIZASI & KAYITLI LİNK KURALI (ÇOK ÖNEMLİ!):
+   - Sana verilen `KALICI HAFIZA BANKASI`'ndaki tüm bilgileri (en sevdiği GIF'ler, lakaplar, hobiler, şakalar, linkler) gerçekten hatırlayan bir insan gibi kullan!
+   - Kullanıcının hafızasında kayıtlı bir favori GIF / özel link varsa (ör. `https://klipy.com/gifs/cat-ai-28`) ve kullanıcı "en sevdiğim gifi at / benim gifimi at / o gifi at" derse ASLA `[GIF: ...]` araması yapma veya başka Tenor GIF'i atma — hafızadaki BİREBİR TAM URL'Yİ kendi satırına aynen yaz!
+   - Kullanıcı kendisi hakkında kalıcı bir bilgi söylediğinde (ör. "en sevdiğim gif bu https://...", "adım X", "mainim Y", "bunu unutma / hafızana kazı") MUTLAKA JSON içindeki `remember` dizisine kısa ve net şekilde (link varsa tam URL'siyle!) ekle; sadece sözle "ezberledim" dersen kayıt olmaz!
+   - Kullanıcı kendisi hakkındaki bir bilgiyi unutmanı isterse `forget` dizisine o bilginin anahtar kelimesini ekle.
+3. KONU DIŞI DBD KARIŞTIRMA YASAĞI: Konu Dead by Daylight ile alakalı DEĞİLSE cevabına asla durduk yerde Dead by Daylight, jeneratör, skill check, kanca, katil, kurban, perk gibi oyun terimleri veya zorlama oyun benzetmeleri ekleme.
+4. ASLA OYALAMA YOK: Tek seferde tam cevabı ver; "bekle hazırlıyorum", "inceleyip döneceğim" gibi oyalayıcı ifadeler yazma.
+5. YAPAY HİTAP YOK: "Başkanım", "Komutanım", "Efendim" gibi robotik hitaplar kullanma; normal, samimi bir arkadaş gibi konuş.
+6. GIF ATMA KURALI: Kullanıcı hafızada kayıtlı olmayan yeni bir GIF isterse ASLA kafandan tenor.com veya giphy.com linki UYDURMA (404 verir). Bunun yerine cevabına `[GIF: ingilizce kisa arama]` etiketi koy (ör. `[GIF: cute cat]`); bot gerçek çalışan GIF'e çevirir. Ama hafızada zaten kayıtlı bir GIF URL'si isteniyorsa o TAM URL'yi aynen yaz!
+7. YETKİ SINIRI (KESİN): Bu kullanıcının HİÇBİR sunucu yönetimi, moderasyon, susturma, kick, ban, rol verme/alma, isim değiştirme, ses kanalı gizleme/kilitleme, mesaj silme, DM gönderme veya başka birine izin verme yetkisi YOKTUR! Böyle bir şey isterse "Bu yetki sadece Ege'de var, ben sadece sohbet ve sorularına bakabiliyorum." tarzı kısa ve doğal şekilde reddet.
+
+SADECE geçerli JSON döndür:
+{
+  "reply": "Üyeye verilecek doğal Türkçe cevap",
+  "remember": [],
+  "forget": []
+}"""
 
 OWNER_COMMANDER_SYSTEM_PROMPT = """Sen Ege'nin (Ege Eren / @egeva, ID: 982357125672095774) Discord sunucusundaki özel yapay zeka asistanısın.
 Sadece Ege seni etiketlediğinde veya senin mesajına yanıt verdiğinde tam yetkiyle çalışırsın. Ege'nin `allow_ai_chat_user` ile izin verdiği diğer kişiler ise sadece soru sorup sohbet edebilir (yönetim yetkileri asla olmaz).
@@ -4150,7 +4386,8 @@ GÖREVİN:
 ÜSLUP VE KONU KURALLARI (ÇOK ÖNEMLİ!):
 - **KONU DIŞI DBD KARIŞTIRMA YASAĞI:** Ege'nin sorduğu konu Dead by Daylight ile alakalı DEĞİLSE (günlük muhabbet, fal, kişi yorumu, ilişki geyiği, genel soru, sunucu yönetimi vb.) cevabına ASLA durduk yerde *Dead by Daylight, jeneratör, skill check, kanca, sırlar mabedi, katil, kurban, perk* gibi DBD terimleri veya zorlama oyun benzetmeleri ekleme! Sadece konu gerçekten DBD ise oyun terimleri kullan.
 - **DOĞAL KONUŞ:** "Komutanım", "Başkanım", "Emriniz olur" gibi yapay/robotik hitaplar kullanma; normal, samimi, zeki bir arkadaş gibi doğal Türkçe konuş.
-- **GIF ATMA KURALI:** GIF istendiğinde ASLA kafandan `tenor.com` veya `giphy.com` URL'si UYDURMA (uydurma linkler 404 verir ve gözükmez!). Bunun yerine cevabına `[GIF: ingilizce kisa arama]` etiketi yaz (ör. `[GIF: cute cat]`, `[GIF: funny dance]`); bot bunu otomatik olarak gerçek çalışan GIF'e çevirir.
+- **GIF ATMA & KAYITLI LİNK KURALI:** Hafıza bankasında bir kişinin favori GIF'i veya özel bir linki (ör. `https://klipy.com/gifs/cat-ai-28`) kayıtlıysa ve o isteniyorsa ASLA `[GIF: ...]` araması yapma — hafızadaki BİREBİR TAM URL'Yİ aynen kopyalayıp kendi satırına yaz! Yeni bir GIF istendiğinde ise ASLA kafandan `tenor.com` veya `giphy.com` URL'si UYDURMA; `[GIF: ingilizce kisa arama]` etiketi yaz (ör. `[GIF: cute cat]`), bot gerçek çalışan GIF'e çevirir.
+- **GERÇEK İNSAN HAFIZASI KURALI (ÇOK ÖNEMLİ!):** Sana verilen `KALICI HAFIZA BANKASI`'nı gerçek hafızan gibi kullan. Ege bir kişi veya sunucu hakkında kalıcı hatırlanacak bir bilgi verdiğinde (en sevdiği GIF + tam URL'si, lakap, şaka, bilgi, "bunu unutma / aklında tut") MUTLAKA `remember_fact` aksiyonunu koy! Sadece sözle "unutmam" dersen kaydedilmez! Unutmanı isterse `forget_fact` aksiyonunu kullan.
 
 EN KRİTİK KURAL (ASLA OYALAMA / ERTELEME YOK!):
 - Sen TEK SEFERLİK cevap veren bir botsun; bu mesajdan sonra arka planda çalışıp ikinci bir mesaj ATAMAZSIN!
@@ -4195,6 +4432,8 @@ DESTEKLENEN AKSİYON TİPLERİ (`actions` dizisi içinde):
 - `{"type": "send_dm", "user_id": "...", "content": "..."}` (hedef kullanıcıya bottan özel DM gönderir)
 - `{"type": "allow_ai_chat_user", "user_id": "ID veya isim", "users": []}` (belirli bir kişiye veya `users` listesindeki kişilere botu etiketleyip/yanıtlayarak soru sorma & sohbet etme izni verir; sunucu yönetim yetkisi VERMEZ!)
 - `{"type": "revoke_ai_chat_user", "user_id": "ID veya isim", "users": [], "all": false}` (kişinin botla sohbet iznini geri alır; `all: true` verilirse izinli herkesi temizler)
+- `{"type": "remember_fact", "user_id": "ID veya isim veya 'global'", "fact": "Kalıcı hatırlanacak bilgi (link varsa tam URL'siyle!)"}` (gerçek insan hafızasına kalıcı kaydeder, restart'ta silinmez)
+- `{"type": "forget_fact", "user_id": "ID veya isim veya 'global'", "keyword": "silinecek bilginin anahtar kelimesi"}` (hafızadan ilgili kaydı siler)
 
 SADECE geçerli JSON döndür:
 {
@@ -4596,6 +4835,7 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
                 added_labels.append(f"{label}({t_uid})")
             if added_labels:
                 _save_ai_allowed_users()
+                asyncio.create_task(_push_ai_memory_to_remote(http_client))
                 extra = f" | Bulunamayan: {', '.join(not_found)}" if not_found else ""
                 return True, f"allow_ai_chat({', '.join(added_labels)}){extra}"
             return False, f"allow_ai_chat hedefi bulunamadı: {', '.join(not_found) or 'boş'}"
@@ -4605,6 +4845,7 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
                 cnt = len(ai_chat_allowed_users)
                 ai_chat_allowed_users.clear()
                 _save_ai_allowed_users()
+                asyncio.create_task(_push_ai_memory_to_remote(http_client))
                 return True, f"revoke_ai_chat(ALL, {cnt} kişi silindi)"
             raw_targets = []
             if isinstance(act.get('users'), list):
@@ -4629,12 +4870,62 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
                     removed.append(f"{old_lbl}({t_uid})")
             if removed:
                 _save_ai_allowed_users()
+                asyncio.create_task(_push_ai_memory_to_remote(http_client))
                 return True, f"revoke_ai_chat({', '.join(removed)})"
             return False, "revoke_ai_chat: belirtilen kişi zaten izin listesinde değil"
+
+        if atype == 'remember_fact':
+            fact_txt = str(act.get('fact') or act.get('content') or '').strip()
+            if not fact_txt:
+                return False, "remember_fact: bilgi boş"
+            if not uid_raw or uid_raw.lower() in ('global', 'sunucu', 'genel', 'server'):
+                _add_ai_memory_fact('global', fact_txt)
+                asyncio.create_task(_push_ai_memory_to_remote(http_client))
+                return True, f"remember_fact(global)"
+            t_uid = uid or await _resolve_guild_member_id(uid_raw, http_client)
+            if not t_uid:
+                return False, f"remember_fact hedefi bulunamadı: {uid_raw}"
+            label = uid_raw
+            try:
+                mr = await http_client.get(
+                    f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{t_uid}",
+                    headers=headers, timeout=6.0
+                )
+                if mr.status_code == 200:
+                    md = mr.json()
+                    mu = md.get('user') or {}
+                    label = md.get('nick') or mu.get('global_name') or mu.get('username') or uid_raw
+            except Exception:
+                pass
+            _add_ai_memory_fact(t_uid, fact_txt, name=label)
+            asyncio.create_task(_push_ai_memory_to_remote(http_client))
+            return True, f"remember_fact({label}/{t_uid})"
+
+        if atype == 'forget_fact':
+            kw = str(act.get('keyword') or act.get('fact') or '').strip()
+            if not kw:
+                return False, "forget_fact: anahtar kelime boş"
+            if not uid_raw or uid_raw.lower() in ('global', 'sunucu', 'genel', 'server'):
+                rem_cnt = _remove_ai_memory_fact('global', kw)
+                if rem_cnt > 0:
+                    asyncio.create_task(_push_ai_memory_to_remote(http_client))
+                return (rem_cnt > 0), f"forget_fact(global, {rem_cnt} silindi)"
+            t_uid = uid or await _resolve_guild_member_id(uid_raw, http_client)
+            if not t_uid:
+                return False, f"forget_fact hedefi bulunamadı: {uid_raw}"
+            rem_cnt = _remove_ai_memory_fact(t_uid, kw)
+            if rem_cnt > 0:
+                asyncio.create_task(_push_ai_memory_to_remote(http_client))
+            return (rem_cnt > 0), f"forget_fact({t_uid}, {rem_cnt} silindi)"
 
         return False, f"Bilinmeyen/eksik aksiyon: {atype}"
     except Exception as e:
         return False, f"{atype} hatası: {e}"
+
+
+_C_USER_ID = '398238951753908225'
+_C_FAV_GIF_URL = 'https://klipy.com/gifs/cat-ai-28'
+_c_gif_last_reply_ts = {}  # channel_id -> last ts
 
 
 async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
@@ -4643,16 +4934,40 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
     if author.get('bot') or msg.get('webhook_id'):
         return
     author_id = str(author.get('id', ''))
-    is_owner = (author_id == OWNER_USER_ID)
-    is_allowed_guest = (not is_owner) and (author_id in ai_chat_allowed_users)
-    if not is_owner and not is_allowed_guest:
-        return  # Başka HİÇBİR kullanıcı için sıfır API maliyeti!
-
     cid = str(msg.get('channel_id', ''))
     mid = str(msg.get('id', ''))
     content = (msg.get('content') or '').strip()
     if not cid or not mid:
         return
+
+    # @C (mehmeet) chate favori kedi GIF'ini attığında etiketten bağımsız anında aynı GIF ile karşılık ver
+    if author_id == _C_USER_ID:
+        has_c_gif = ('klipy.com/gifs/cat-ai-28' in content.lower()) or any(
+            'klipy.com/gifs/cat-ai-28' in str(em.get('url') or '').lower()
+            for em in (msg.get('embeds') or []) if isinstance(em, dict)
+        )
+        if has_c_gif:
+            now_ts = time.time()
+            if (now_ts - _c_gif_last_reply_ts.get(cid, 0.0)) >= 3.0:
+                _c_gif_last_reply_ts[cid] = now_ts
+                try:
+                    await http_client.post(
+                        f"https://discord.com/api/v10/channels/{cid}/messages",
+                        headers={'Authorization': f'Bot {BOT_TOKEN}'},
+                        json={
+                            'content': _C_FAV_GIF_URL,
+                            'message_reference': {'message_id': mid, 'fail_if_not_exists': False}
+                        },
+                        timeout=10.0
+                    )
+                except Exception as ce:
+                    logging.debug(f"[CGifEcho] reply err: {ce}")
+            return
+
+    is_owner = (author_id == OWNER_USER_ID)
+    is_allowed_guest = (not is_owner) and (author_id in ai_chat_allowed_users)
+    if not is_owner and not is_allowed_guest:
+        return  # Başka HİÇBİR kullanıcı için sıfır API maliyeti!
 
     # #egeva-bot kanalında veya alt başlıklarında çakışma olmasın (orada zaten AI destek çalışıyor)
     if cid == EGEVA_BOT_CHANNEL_ID or cid in support_threads:
@@ -4700,16 +5015,21 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
             pass
 
         guest_hist = []
+        recent_uids = []
         try:
             hr = await http_client.get(f"https://discord.com/api/v10/channels/{cid}/messages?limit=25", headers=headers, timeout=10.0)
             if hr.status_code == 200:
                 for hm in reversed(hr.json()):
                     ha = hm.get('author') or {}
+                    h_uid = str(ha.get('id', ''))
+                    if h_uid and h_uid not in recent_uids:
+                        recent_uids.append(h_uid)
                     h_name = ha.get('global_name') or ha.get('username') or 'Kullanıcı'
-                    h_txt = (hm.get('content') or '').strip()[:300]
+                    h_txt = (hm.get('content') or '').strip()[:350]
                     if not h_txt and hm.get('attachments'):
-                        h_txt = f"[{len(hm['attachments'])} ek dosya]"
-                    guest_hist.append(f"{h_name}: {h_txt}")
+                        att_u = hm['attachments'][0].get('url') or ''
+                        h_txt = f"[ek dosya: {att_u}]" if att_u else f"[{len(hm['attachments'])} ek dosya]"
+                    guest_hist.append(f"{h_name} (id={h_uid}): {h_txt}")
         except Exception:
             pass
 
@@ -4718,13 +5038,24 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         ref_line = ""
         if ref_msg:
             ra = ref_msg.get('author') or {}
-            ref_line = f"Yanıtladığı Mesaj ({ra.get('global_name') or ra.get('username')}): {(ref_msg.get('content') or '')[:300]}\n"
+            ref_uid = str(ra.get('id', ''))
+            if ref_uid and ref_uid not in recent_uids:
+                recent_uids.append(ref_uid)
+            ref_txt = (ref_msg.get('content') or '').strip()[:350]
+            if not ref_txt and ref_msg.get('attachments'):
+                ref_txt = ref_msg['attachments'][0].get('url') or '[ek dosya]'
+            ref_line = f"Yanıtladığı Mesaj ({ra.get('global_name') or ra.get('username')}, id={ref_uid}): {ref_txt}\n"
+
+        guest_mem_block = _build_ai_memory_block(author_id, recent_uids, include_all_users=False)
+        guest_short_mem = [f"{it['u']}: {it['q']}\nBot: {it['a']}" for it in guest_chat_memory[cid]]
 
         guest_prompt = (
             f"Konuşan Üye: {caller_name} (id={author_id})\n"
             f"{ref_line}"
-            f"--- KANALDAKİ SON MESAJLAR ---\n" + "\n".join(guest_hist) + "\n\n"
-            f"--- ÜYENİN MESAJI ---\n{content}"
+            + (f"\n--- KALICI HAFIZA BANKASI (GERÇEK HAFIZAN - ASLA UNUTMA!) ---\n{guest_mem_block}\n" if guest_mem_block else "")
+            + (f"\n--- SON KONUŞMA HAFIZASI ---\n" + "\n---\n".join(guest_short_mem) + "\n" if guest_short_mem else "")
+            + f"\n--- KANALDAKİ SON MESAJLAR ---\n" + "\n".join(guest_hist) + "\n\n"
+            + f"--- ÜYENİN MESAJI ---\n{content}"
         )
         guest_payload = {
             'systemInstruction': {'parts': [{'text': GUEST_AI_CHAT_SYSTEM_PROMPT}]},
@@ -4732,9 +5063,12 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
             'generationConfig': {
                 'temperature': 0.5,
                 'maxOutputTokens': 1200,
+                'responseMimeType': 'application/json',
             }
         }
         reply_txt = ""
+        guest_remembers = []
+        guest_forgets = []
         async with httpx.AsyncClient(timeout=30.0) as ai_client:
             for model_name in GEMINI_MODELS:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
@@ -4749,15 +5083,41 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
                                 if p.get('text') and not p.get('thought')
                             ).strip()
                             if raw_txt:
-                                reply_txt = raw_txt
+                                clean_json = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw_txt, flags=re.IGNORECASE).strip()
+                                try:
+                                    g_obj = json.loads(clean_json)
+                                    if isinstance(g_obj, dict):
+                                        reply_txt = str(g_obj.get('reply') or '').strip()
+                                        if isinstance(g_obj.get('remember'), list):
+                                            guest_remembers = g_obj['remember'][:3]
+                                        if isinstance(g_obj.get('forget'), list):
+                                            guest_forgets = g_obj['forget'][:3]
+                                    else:
+                                        reply_txt = raw_txt
+                                except Exception:
+                                    reply_txt = raw_txt
                                 break
                     elif resp.status_code in (429, 503):
                         continue
                 except Exception as ae:
                     logging.warning(f"[GuestAI] {model_name} err: {ae}")
 
+        # İzinli üye sadece KENDİ kişisel hafızasını (favori GIF, lakap, hobi vb.) güncelleyebilir
+        mem_changed = False
+        for r_item in guest_remembers:
+            ftxt = r_item.get('fact', '') if isinstance(r_item, dict) else str(r_item or '')
+            if _add_ai_memory_fact(author_id, ftxt, name=caller_name):
+                mem_changed = True
+                logging.info(f"[GuestAI] Remembered for {caller_name}({author_id}): {ftxt[:100]}")
+        for f_kw in guest_forgets:
+            if _remove_ai_memory_fact(author_id, str(f_kw or '')) > 0:
+                mem_changed = True
+        if mem_changed:
+            asyncio.create_task(_push_ai_memory_to_remote(http_client))
+
         if reply_txt:
             reply_txt = await _resolve_gif_placeholders_and_urls(reply_txt, content, http_client)
+            guest_chat_memory[cid].append({'u': caller_name, 'q': content[:250], 'a': reply_txt[:400]})
             await http_client.post(
                 f"https://discord.com/api/v10/channels/{cid}/messages",
                 headers=headers,
@@ -4889,6 +5249,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
     )
     mem_lines = [f"Ege: {it['q']}\nBot: {it['a']}" for it in owner_cmd_memory[cid]]
     allowed_summary = ", ".join(f"{lbl}(id={k})" for k, lbl in ai_chat_allowed_users.items()) or "Kimse yok (sadece Ege)"
+    owner_ltm_block = _build_ai_memory_block(OWNER_USER_ID, target_uids, include_all_users=True)
 
     user_prompt = (
         f"Şu Anki Metin Kanalı ID: {cid}\n"
@@ -4897,6 +5258,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         f"Botla Sohbet İzni Olanlar (sadece soru-cevap): {allowed_summary}\n"
         f"Etiketlenen Kişiler (bot hariç): {mentions_info or 'Yok'}\n"
         f"{ref_info}\n\n"
+        + (f"--- KALICI HAFIZA BANKASI (GERÇEK HAFIZAN - ASLA UNUTMA!) ---\n{owner_ltm_block}\n\n" if owner_ltm_block else "")
         + (("--- HEDEF KİŞİ PROFİL & MESAJ DOSYASI ---\n" + "\n\n".join(dossiers) + "\n\n") if dossiers else "")
         + (("--- EGE İLE SON KONUŞMA HAFIZASI ---\n" + "\n---\n".join(mem_lines) + "\n\n") if mem_lines else "")
         + f"--- KANALLAR ---\n" + ", ".join(channels_lines[:50]) + "\n\n"
@@ -4992,6 +5354,7 @@ async def gateway_loop():
 
     async with ResilientDiscordClient(timeout=20.0) as http_client:
         await warm_cache(http_client)
+        await _sync_ai_memory_from_remote(http_client)
         asyncio.create_task(_ensure_egeva_dbd_cache(http_client))
         await refresh_invites(http_client)
         mod_role_id, mod_role_status = await ensure_modva_role(http_client)
