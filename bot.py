@@ -4959,7 +4959,7 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
             if not target_vc_id:
                 return False, "Hedef kişi şu an bir ses kanalında değil"
             voice_name = str(act.get('voice') or TTS_DEFAULT_VOICE).strip() or TTS_DEFAULT_VOICE
-            ok_v, v_msg = await _trigger_voice_tts(target_vc_id, spoken_text, voice_name)
+            ok_v, v_msg = await _trigger_voice_tts(target_vc_id, spoken_text, voice_name, default_text_cid, http_client)
             return ok_v, v_msg
 
         if atype == 'leave_voice':
@@ -5041,21 +5041,57 @@ async def _stop_and_leave_voice() -> tuple:
     return True, ("Ses kanalından çıkıldı" if left_any else "Bot zaten seste değil")
 
 
-async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str):
-    """Edge-TTS ile MP3 üretir, ses kanalına girer, FFmpegOpusAudio ile okur ve bitince çıkar."""
+async def _encode_mp3_to_ogg_opus(mp3_path: str, ogg_path: str, ffmpeg_exe: str) -> tuple:
+    """MP3 dosyasını Discord'un istediği 48kHz stereo Ogg/Opus formatına çevirir (önce libopus, yoksa FFmpeg yerleşik opus)."""
+    attempts = [
+        ('libopus', [ffmpeg_exe, '-y', '-i', mp3_path, '-vn', '-c:a', 'libopus', '-ar', '48000', '-ac', '2', '-b:a', '128k', '-f', 'ogg', ogg_path]),
+        ('native_opus', [ffmpeg_exe, '-y', '-i', mp3_path, '-vn', '-c:a', 'opus', '-strict', '-2', '-ar', '48000', '-ac', '2', '-b:a', '128k', '-f', 'ogg', ogg_path]),
+    ]
+    last_err = ''
+    for name, cmd in attempts:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+            if proc.returncode == 0 and os.path.exists(ogg_path) and os.path.getsize(ogg_path) > 400:
+                logging.info(f"🎙️ [VoiceTTS] Opus encode OK ({name}, {os.path.getsize(ogg_path)} bytes)")
+                return True, name
+            err_tail = (stderr_b or b'').decode('utf-8', errors='ignore').strip()[-240:]
+            last_err = f"{name} rc={proc.returncode}: {err_tail}"
+            logging.warning(f"[VoiceTTS] Encode attempt failed: {last_err}")
+        except Exception as e:
+            last_err = f"{name} exc={e}"
+            logging.warning(f"[VoiceTTS] Encode exc: {last_err}")
+    return False, last_err
+
+
+async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str, report_cid: str = '', http_client: httpx.AsyncClient = None):
+    """Edge-TTS ile MP3 üretir, Ogg/Opus'a çevirir, ses kanalına girer, codec='copy' ile okur ve bitince çıkar."""
     _ensure_voice_primitives()
     clean_txt = _clean_tts_text(spoken_text)
     if not clean_txt:
         return
-    tmp_mp3 = os.path.join(tempfile.gettempdir(), f"egeva_tts_{int(time.time() * 1000)}.mp3")
+    ts_tag = int(time.time() * 1000)
+    tmp_mp3 = os.path.join(tempfile.gettempdir(), f"egeva_tts_{ts_tag}.mp3")
+    tmp_ogg = os.path.join(tempfile.gettempdir(), f"egeva_tts_{ts_tag}.ogg")
     vc = None
+    err_to_report = ''
     async with _voice_play_lock:
         try:
             # 1) Doğal Türkçe erkek sesi (edge-tts) ile MP3 üret
             comm = _edge_tts_lib.Communicate(clean_txt, voice=voice_name, rate='+0%')
             await comm.save(tmp_mp3)
+            if not os.path.exists(tmp_mp3) or os.path.getsize(tmp_mp3) < 200:
+                raise RuntimeError("TTS ses dosyası boş oluştu")
 
-            # 2) Hedef ses kanalını bul ve bağlan
+            # 2) MP3 -> 48kHz stereo Ogg/Opus dönüştür (imageio-ffmpeg'de libopus yoksa native opus devreye girer)
+            ffmpeg_exe = _imageio_ffmpeg_lib.get_ffmpeg_exe()
+            enc_ok, enc_info = await _encode_mp3_to_ogg_opus(tmp_mp3, tmp_ogg, ffmpeg_exe)
+
+            # 3) Hedef ses kanalını bul ve bağlan
             ch = _voice_helper_client.get_channel(int(channel_id))
             if ch is None:
                 ch = await _voice_helper_client.fetch_channel(int(channel_id))
@@ -5076,36 +5112,51 @@ async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str):
                         pass
                 vc = await ch.connect(timeout=20.0, reconnect=False, self_deaf=True)
 
-            # 3) FFmpegOpusAudio + imageio-ffmpeg (sistem libopus0 / apt ffmpeg gerektirmez!)
-            ffmpeg_exe = _imageio_ffmpeg_lib.get_ffmpeg_exe()
-            source = _discord_voice_lib.FFmpegOpusAudio(
-                tmp_mp3,
-                executable=ffmpeg_exe,
-                codec='libopus',
-                bitrate=128,
-            )
+            # 4) Ogg/Opus varsa codec='copy' ile sıfır re-encode oynat; yoksa FFmpegPCMAudio fallback
+            if enc_ok:
+                source = _discord_voice_lib.FFmpegOpusAudio(
+                    tmp_ogg,
+                    executable=ffmpeg_exe,
+                    codec='copy',
+                )
+            else:
+                source = _discord_voice_lib.FFmpegPCMAudio(
+                    tmp_mp3,
+                    executable=ffmpeg_exe,
+                )
+
             loop = asyncio.get_running_loop()
             done_ev = asyncio.Event()
+            play_err_box = []
 
             def _after_play(err):
                 if err:
+                    play_err_box.append(str(err))
                     logging.warning(f"[VoiceTTS] Playback err: {err}")
                 loop.call_soon_threadsafe(done_ev.set)
 
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.6)
+            t_start = time.time()
             vc.play(source, after=_after_play)
-            logging.info(f"🎙️ [VoiceTTS] Oynatılıyor (vc={channel_id}, voice={voice_name}, len={len(clean_txt)})")
+            logging.info(f"🎙️ [VoiceTTS] Oynatılıyor (vc={channel_id}, voice={voice_name}, enc={enc_info}, len={len(clean_txt)})")
             try:
                 await asyncio.wait_for(done_ev.wait(), timeout=240.0)
             except asyncio.TimeoutError:
                 if vc.is_playing():
                     vc.stop()
+            elapsed = time.time() - t_start
+            logging.info(f"🎙️ [VoiceTTS] Bitti (vc={channel_id}, süre={elapsed:.1f}s)")
+            if play_err_box:
+                err_to_report = f"Ses oynatma hatası: {play_err_box[0][:180]}"
+            elif elapsed < 0.8:
+                err_to_report = f"Ses dosyası anında kesildi ({elapsed:.2f}s, enc={enc_info})"
             await asyncio.sleep(0.5)
         except asyncio.CancelledError:
             if vc and vc.is_playing():
                 vc.stop()
             raise
         except Exception as e:
+            err_to_report = f"Ses hatası: {str(e)[:200]}"
             logging.error(f"[VoiceTTS] Runner hatası (vc={channel_id}): {e}")
         finally:
             if vc and vc.is_connected():
@@ -5113,14 +5164,25 @@ async def _voice_tts_runner(channel_id: str, spoken_text: str, voice_name: str):
                     await vc.disconnect(force=True)
                 except Exception:
                     pass
-            try:
-                if os.path.exists(tmp_mp3):
-                    os.remove(tmp_mp3)
-            except Exception:
-                pass
+            for fp in (tmp_mp3, tmp_ogg):
+                try:
+                    if os.path.exists(fp):
+                        os.remove(fp)
+                except Exception:
+                    pass
+            if err_to_report and report_cid and http_client is not None:
+                try:
+                    await http_client.post(
+                        f"https://discord.com/api/v10/channels/{report_cid}/messages",
+                        headers={'Authorization': f'Bot {BOT_TOKEN}'},
+                        json={'content': f"⚠️ [Ses Motoru] {err_to_report}"},
+                        timeout=8.0
+                    )
+                except Exception:
+                    pass
 
 
-async def _trigger_voice_tts(channel_id: str, spoken_text: str, voice_name: str = TTS_DEFAULT_VOICE) -> tuple:
+async def _trigger_voice_tts(channel_id: str, spoken_text: str, voice_name: str = TTS_DEFAULT_VOICE, report_cid: str = '', http_client: httpx.AsyncClient = None) -> tuple:
     global _voice_active_task
     if not VOICE_TTS_AVAILABLE:
         return False, "Ses kütüphaneleri yüklü değil"
@@ -5132,7 +5194,7 @@ async def _trigger_voice_tts(channel_id: str, spoken_text: str, voice_name: str 
             return False, "Ses motoru henüz hazır değil, birkaç saniye sonra tekrar dene"
     if _voice_active_task and not _voice_active_task.done():
         _voice_active_task.cancel()
-    _voice_active_task = asyncio.create_task(_voice_tts_runner(channel_id, spoken_text, voice_name))
+    _voice_active_task = asyncio.create_task(_voice_tts_runner(channel_id, spoken_text, voice_name, report_cid, http_client))
     return True, f"speak_in_voice(vc={channel_id}, voice={voice_name})"
 
 
