@@ -17,6 +17,7 @@ import html as html_lib
 import json
 import logging
 import os
+import random
 import re
 import sys
 import time
@@ -4008,6 +4009,125 @@ def _save_ai_allowed_users():
 
 ai_chat_allowed_users = _load_ai_allowed_users()
 
+_TR_ASCII_MAP = str.maketrans('çğıöşüÇĞİÖŞÜ', 'cgiosuCGIOSU')
+_GIF_TAG_RE = re.compile(r'\[GIF:\s*([^\]]+?)\]', re.IGNORECASE)
+_MD_GIF_LINK_RE = re.compile(r'\[[^\]]*\]\((https?://(?:www\.|media\d*\.)?(?:tenor\.com|giphy\.com)/[^\s)]+)\)', re.IGNORECASE)
+_RAW_GIF_URL_RE = re.compile(r'<?(https?://(?:www\.|media\d*\.)?(?:tenor\.com|giphy\.com)/[^\s<>)"\']+)>?', re.IGNORECASE)
+
+
+async def _search_real_gif(query: str, http_client: httpx.AsyncClient) -> str:
+    """Tenor ve Giphy üzerinden gerçekten çalışan (HTTP 200) canlı GIF URL'si bulur."""
+    clean_q = re.sub(r'[^a-zA-Z0-9\s-]', ' ', str(query or '').translate(_TR_ASCII_MAP))
+    words = [w for w in clean_q.lower().split() if w and w not in ('gif', 'gifs', 'at', 'gonder', 'bana', 'bir', 'tane', 'duzgun', 'calismiyo')]
+    if not words:
+        words = ['funny', 'cat']
+    slug_variants = ['-'.join(words[:5])]
+    if len(words) > 2:
+        slug_variants.append('-'.join(words[:2]))
+
+    ua_headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+
+    # 1) Primary: Tenor canlı arama (/view/...-ID -> Discord native Tenor GIF oynatıcısı)
+    for slug in slug_variants:
+        try:
+            r = await http_client.get(
+                f"https://tenor.com/search/{urllib.parse.quote(slug)}-gifs",
+                headers=ua_headers, follow_redirects=True, timeout=8.0
+            )
+            if r.status_code == 200:
+                found = []
+                seen = set()
+                for m in re.finditer(r'/view/[a-zA-Z0-9-]+-\d{6,}', r.text):
+                    path = m.group(0)
+                    if path not in seen:
+                        seen.add(path)
+                        found.append(f"https://tenor.com{path}")
+                        if len(found) >= 8:
+                            break
+                if found:
+                    return random.choice(found[:6])
+        except Exception as e:
+            logging.debug(f"[GifSearch] Tenor err ({slug}): {e}")
+
+    # 2) Fallback: Giphy canlı arama (direkt .gif linki)
+    for slug in slug_variants:
+        try:
+            r = await http_client.get(
+                f"https://giphy.com/search/{urllib.parse.quote(slug)}",
+                headers=ua_headers, follow_redirects=True, timeout=8.0
+            )
+            if r.status_code == 200:
+                found = []
+                seen = set()
+                for m in re.finditer(r'https://media\d?\.giphy\.com/media/[^"\'\s<>]+/giphy\.gif', r.text):
+                    u = m.group(0)
+                    if u not in seen:
+                        seen.add(u)
+                        found.append(u)
+                        if len(found) >= 8:
+                            break
+                if found:
+                    return random.choice(found[:6])
+        except Exception as e:
+            logging.debug(f"[GifSearch] Giphy err ({slug}): {e}")
+
+    return ''
+
+
+async def _resolve_gif_placeholders_and_urls(text: str, fallback_query: str, http_client: httpx.AsyncClient) -> str:
+    """[GIF: ...] etiketlerini gerçek Tenor/Giphy GIF'iyle değiştirir ve AI'ın uydurduğu kırık (404) Tenor/Giphy linklerini canlı çalışan GIF ile düzeltir."""
+    if not text:
+        return text
+
+    # 1) Markdown [metin](tenor/giphy) sarmasını aç (Discord markdown linkleri GIF olarak gömmez)
+    out = _MD_GIF_LINK_RE.sub(r'\1', text)
+
+    # 2) [GIF: arama terimi] etiketlerini gerçek GIF ile değiştir (en fazla 2 adet)
+    tag_matches = list(_GIF_TAG_RE.finditer(out))
+    for m in tag_matches[:2]:
+        q = m.group(1).strip()
+        real_url = await _search_real_gif(q or fallback_query, http_client)
+        if real_url:
+            out = out.replace(m.group(0), f"\n{real_url}\n", 1)
+        else:
+            out = out.replace(m.group(0), "", 1)
+
+    # 3) AI'ın yine de doğrudan yazdığı tenor/giphy URL'lerini doğrula; 404/kırık ise slug'dan gerçek GIF bul!
+    ua_headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+    url_matches = list(_RAW_GIF_URL_RE.finditer(out))
+    checked = set()
+    for m in url_matches[:2]:
+        full_tok = m.group(0)
+        url = m.group(1)
+        if url in checked:
+            continue
+        checked.add(url)
+        is_valid = False
+        try:
+            chk = await http_client.get(url, headers=ua_headers, follow_redirects=True, timeout=6.0)
+            if chk.status_code == 200:
+                if 'tenor.com/view/' in url.lower():
+                    is_valid = ('media.tenor.com' in chk.text or 'media1.tenor.com' in chk.text)
+                else:
+                    is_valid = True
+        except Exception:
+            is_valid = False
+
+        if is_valid:
+            if full_tok != url:
+                out = out.replace(full_tok, url, 1)
+        else:
+            slug_part = url.rstrip('/').split('/')[-1]
+            slug_q = re.sub(r'-?gif-?\d*$', '', slug_part, flags=re.IGNORECASE).replace('-', ' ').strip()
+            real_url = await _search_real_gif(slug_q or fallback_query, http_client)
+            if real_url:
+                out = out.replace(full_tok, real_url, 1)
+            else:
+                out = out.replace(full_tok, '', 1)
+
+    return re.sub(r'\n{3,}', '\n\n', out).strip()
+
+
 GUEST_AI_CHAT_SYSTEM_PROMPT = """Sen Ege'nin (Ege Eren / @egeva) Discord sunucusundaki yapay zeka asistanısın.
 Şu an seninle konuşan kişi Ege DEĞİL; Ege'nin sana sadece sohbet ve soru-cevap izni verdiği bir sunucu üyesidir.
 
@@ -4016,7 +4136,8 @@ KURALLAR:
 2. KONU DIŞI DBD KARIŞTIRMA YASAĞI: Konu Dead by Daylight ile alakalı DEĞİLSE cevabına asla durduk yerde Dead by Daylight, jeneratör, skill check, kanca, katil, kurban, perk gibi oyun terimleri veya zorlama oyun benzetmeleri ekleme.
 3. ASLA OYALAMA YOK: Tek seferde tam cevabı ver; "bekle hazırlıyorum", "inceleyip döneceğim" gibi oyalayıcı ifadeler yazma.
 4. YAPAY HİTAP YOK: "Başkanım", "Komutanım", "Efendim" gibi robotik hitaplar kullanma; normal, samimi bir arkadaş gibi konuş.
-5. YETKİ SINIRI (KESİN): Bu kullanıcının HİÇBİR sunucu yönetimi, moderasyon, susturma, kick, ban, rol verme/alma, isim değiştirme, ses kanalı gizleme/kilitleme, mesaj silme, DM gönderme veya başka birine izin verme yetkisi YOKTUR! Böyle bir şey isterse "Bu yetki sadece Ege'de var, ben sadece sohbet ve sorularına bakabiliyorum." tarzı kısa ve doğal şekilde reddet; asla yapmış gibi davranma."""
+5. GIF ATMA KURALI: Kullanıcı GIF isterse ASLA kafandan tenor.com veya giphy.com linki UYDURMA (uydurma linkler 404 verir ve Discord'da açılmaz!). Bunun yerine cevabına `[GIF: ingilizce kisa arama]` etiketi koy (ör. `[GIF: cute cat]`, `[GIF: funny laugh]`, `[GIF: dance]`); bot bunu otomatik olarak gerçek, çalışan Tenor/Giphy GIF linkiyle değiştirir!
+6. YETKİ SINIRI (KESİN): Bu kullanıcının HİÇBİR sunucu yönetimi, moderasyon, susturma, kick, ban, rol verme/alma, isim değiştirme, ses kanalı gizleme/kilitleme, mesaj silme, DM gönderme veya başka birine izin verme yetkisi YOKTUR! Böyle bir şey isterse "Bu yetki sadece Ege'de var, ben sadece sohbet ve sorularına bakabiliyorum." tarzı kısa ve doğal şekilde reddet; asla yapmış gibi davranma."""
 
 OWNER_COMMANDER_SYSTEM_PROMPT = """Sen Ege'nin (Ege Eren / @egeva, ID: 982357125672095774) Discord sunucusundaki özel yapay zeka asistanısın.
 Sadece Ege seni etiketlediğinde veya senin mesajına yanıt verdiğinde tam yetkiyle çalışırsın. Ege'nin `allow_ai_chat_user` ile izin verdiği diğer kişiler ise sadece soru sorup sohbet edebilir (yönetim yetkileri asla olmaz).
@@ -4029,6 +4150,7 @@ GÖREVİN:
 ÜSLUP VE KONU KURALLARI (ÇOK ÖNEMLİ!):
 - **KONU DIŞI DBD KARIŞTIRMA YASAĞI:** Ege'nin sorduğu konu Dead by Daylight ile alakalı DEĞİLSE (günlük muhabbet, fal, kişi yorumu, ilişki geyiği, genel soru, sunucu yönetimi vb.) cevabına ASLA durduk yerde *Dead by Daylight, jeneratör, skill check, kanca, sırlar mabedi, katil, kurban, perk* gibi DBD terimleri veya zorlama oyun benzetmeleri ekleme! Sadece konu gerçekten DBD ise oyun terimleri kullan.
 - **DOĞAL KONUŞ:** "Komutanım", "Başkanım", "Emriniz olur" gibi yapay/robotik hitaplar kullanma; normal, samimi, zeki bir arkadaş gibi doğal Türkçe konuş.
+- **GIF ATMA KURALI:** GIF istendiğinde ASLA kafandan `tenor.com` veya `giphy.com` URL'si UYDURMA (uydurma linkler 404 verir ve gözükmez!). Bunun yerine cevabına `[GIF: ingilizce kisa arama]` etiketi yaz (ör. `[GIF: cute cat]`, `[GIF: funny dance]`); bot bunu otomatik olarak gerçek çalışan GIF'e çevirir.
 
 EN KRİTİK KURAL (ASLA OYALAMA / ERTELEME YOK!):
 - Sen TEK SEFERLİK cevap veren bir botsun; bu mesajdan sonra arka planda çalışıp ikinci bir mesaj ATAMAZSIN!
@@ -4405,6 +4527,7 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
             msg_txt = str(act.get('content') or '').strip()[:1900]
             if not msg_txt:
                 return False, "Gönderilecek mesaj boş"
+            msg_txt = (await _resolve_gif_placeholders_and_urls(msg_txt, msg_txt, http_client))[:1900]
             body = {'content': msg_txt}
             rep_id = str(act.get('reply_to_message_id') or '').strip()
             if rep_id:
@@ -4421,6 +4544,7 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
             msg_txt = str(act.get('content') or '').strip()[:1900]
             if not msg_txt:
                 return False, "DM mesajı boş"
+            msg_txt = (await _resolve_gif_placeholders_and_urls(msg_txt, msg_txt, http_client))[:1900]
             dm_open = await http_client.post(
                 "https://discord.com/api/v10/users/@me/channels",
                 headers=headers, json={'recipient_id': uid}, timeout=10.0
@@ -4633,6 +4757,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
                     logging.warning(f"[GuestAI] {model_name} err: {ae}")
 
         if reply_txt:
+            reply_txt = await _resolve_gif_placeholders_and_urls(reply_txt, content, http_client)
             await http_client.post(
                 f"https://discord.com/api/v10/channels/{cid}/messages",
                 headers=headers,
@@ -4843,6 +4968,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         reply_text = (reply_text + fail_str).strip() if reply_text else ("⚠️ İşlem yapılamadı: " + " | ".join(failed_notes))
 
     if reply_text:
+        reply_text = await _resolve_gif_placeholders_and_urls(reply_text, content, http_client)
         owner_cmd_memory[cid].append({'q': content[:300], 'a': reply_text[:500]})
         await http_client.post(
             f"https://discord.com/api/v10/channels/{cid}/messages",
