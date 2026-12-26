@@ -5828,7 +5828,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
             'contents': [{'role': 'user', 'parts': [{'text': guest_prompt}]}],
             'generationConfig': {
                 'temperature': 0.5,
-                'maxOutputTokens': 550,
+                'maxOutputTokens': 2048,
                 'responseMimeType': 'application/json',
             }
         }
@@ -5858,11 +5858,12 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
                                             guest_remembers = g_obj['remember'][:3]
                                         if isinstance(g_obj.get('forget'), list):
                                             guest_forgets = g_obj['forget'][:3]
-                                    else:
-                                        reply_txt = raw_txt
+                                        if reply_txt:
+                                            break
                                 except Exception:
-                                    reply_txt = raw_txt
-                                break
+                                    # Yarım kesilmiş JSON'u asla ham halde Discord'a atma, sonraki modeli dene!
+                                    logging.warning(f"[GuestAI] {model_name} truncated/invalid JSON: {clean_json[:120]}")
+                                    continue
                     elif resp.status_code in (429, 503):
                         continue
                 except Exception as ae:
@@ -6044,7 +6045,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
         'generationConfig': {
             'temperature': 0.3,
-            'maxOutputTokens': 1800,
+            'maxOutputTokens': 2400,
             'responseMimeType': 'application/json'
         }
     }
