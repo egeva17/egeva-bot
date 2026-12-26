@@ -3304,11 +3304,14 @@ async def start_web_server():
     app = web.Application()
     app.router.add_get('/', handle_health_check)
     app.router.add_get('/health', handle_health_check)
+    app.router.add_route('OPTIONS', '/api/bot-dms', handle_bot_dms_api)
+    app.router.add_get('/api/bot-dms', handle_bot_dms_api)
+    app.router.add_post('/api/bot-dms', handle_bot_dms_api)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, '0.0.0.0', PORT)
     await site.start()
-    logging.info(f"🌐 Health Check Web Server running on port {PORT} for Render!")
+    logging.info(f"🌐 Health Check & Admin Bot DM API Server running on port {PORT} for Render!")
     asyncio.create_task(keep_awake_pinger())
 
 # =============================================================================
@@ -4199,10 +4202,202 @@ async def _sync_ai_memory_from_remote(http_client: httpx.AsyncClient):
                 logging.warning(f"[AIMemory] Remote sync err (yerel/varsayılan kullanılacak): {e}")
 
 
+BOT_DM_LOGS_FILE = os.path.join(BASE_DIR, 'bot_dm_logs.json')
+FIREBASE_WEB_API_KEY = os.environ.get('FIREBASE_API_KEY', 'AIzaSyAURb-TC8-veqJ561zg0Wokv1kthOv1Vm8').strip()
+_owner_token_cache = {}  # token -> expiry_ts
+
+
+def _load_bot_dm_logs_local() -> dict:
+    try:
+        if os.path.exists(BOT_DM_LOGS_FILE):
+            with open(BOT_DM_LOGS_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get('conversations'), dict):
+                return data['conversations']
+    except Exception:
+        pass
+    return {}
+
+
+bot_dm_conversations = _load_bot_dm_logs_local()
+
+
+def _save_bot_dm_logs_local():
+    try:
+        with open(BOT_DM_LOGS_FILE, 'w', encoding='utf-8') as f:
+            json.dump({'conversations': bot_dm_conversations}, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _append_bot_dm_local(user_id: str, username: str, display_name: str, avatar_url: str, direction: str, content: str, source: str = '', ts_val: int = 0):
+    uid = re.sub(r'[^0-9]', '', str(user_id or ''))
+    txt = str(content or '').strip()[:2000]
+    if not uid or not txt:
+        return
+    now_i = int(ts_val) if ts_val else int(time.time())
+    conv = bot_dm_conversations.get(uid) or {
+        'user_id': uid,
+        'username': '',
+        'display_name': '',
+        'avatar_url': '',
+        'last_ts': 0,
+        'messages': [],
+    }
+    if username:
+        conv['username'] = str(username)[:80]
+    if display_name:
+        conv['display_name'] = str(display_name)[:80]
+    if avatar_url:
+        conv['avatar_url'] = str(avatar_url)[:320]
+    conv.setdefault('messages', []).append({
+        'id': f"dm_{now_i}_{random.randint(1000, 9999)}",
+        'direction': 'out' if direction == 'out' else 'in',
+        'content': txt,
+        'source': str(source or '')[:40],
+        'ts': now_i,
+        'iso': datetime.datetime.fromtimestamp(now_i, tz=datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+    })
+    if len(conv['messages']) > 120:
+        conv['messages'] = conv['messages'][-120:]
+    conv['last_ts'] = max(int(conv.get('last_ts') or 0), now_i)
+    bot_dm_conversations[uid] = conv
+    _save_bot_dm_logs_local()
+
+
+async def _verify_owner_firebase_token(auth_header: str) -> tuple:
+    if not auth_header or not auth_header.lower().startswith('bearer '):
+        return False, 'Oturum anahtarı eksik.'
+    token = auth_header[7:].strip()
+    if not token:
+        return False, 'Geçersiz oturum anahtarı.'
+    now_t = time.time()
+    cached_exp = _owner_token_cache.get(token, 0.0)
+    if cached_exp > now_t:
+        return True, 'ok'
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as cli:
+            r = await cli.post(
+                f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={urllib.parse.quote(FIREBASE_WEB_API_KEY)}",
+                json={'idToken': token}
+            )
+            if r.status_code != 200:
+                return False, 'Firebase oturum doğrulaması başarısız.'
+            users = (r.json().get('users') or [])
+            if not users:
+                return False, 'Kullanıcı bulunamadı.'
+            u = users[0]
+            uid = str(u.get('localId') or '')
+            email = str(u.get('email') or '').lower()
+            if uid == 'in00fAzNf1Wvhxp13Ekv14weFu83' or email == 'egernn17@gmail.com':
+                _owner_token_cache[token] = now_t + 300.0
+                if len(_owner_token_cache) > 50:
+                    _owner_token_cache.clear()
+                return True, 'ok'
+            return False, 'Bu panel sadece Kurucu (Owner) erişimine açıktır.'
+    except Exception as e:
+        return False, f'Doğrulama hatası: {e}'
+
+
+async def handle_bot_dms_api(request):
+    """Egeva Admin masaüstü uygulaması için sıfır-503 canlı Bot DM izleme & izin API'si."""
+    cors_hdrs = {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    }
+    if request.method == 'OPTIONS':
+        return web.Response(status=204, headers=cors_hdrs)
+
+    ok_auth, auth_msg = await _verify_owner_firebase_token(request.headers.get('Authorization', ''))
+    if not ok_auth:
+        return web.json_response({'error': auth_msg}, status=403, headers=cors_hdrs)
+
+    if request.method == 'GET':
+        convs = sorted(
+            bot_dm_conversations.values(),
+            key=lambda x: int(x.get('last_ts') or 0),
+            reverse=True
+        )
+        return web.json_response({
+            'ok': True,
+            'conversations': convs,
+            'dm_allowed_users': dict(ai_dm_allowed_users),
+            'chat_allowed_users': dict(ai_chat_allowed_users),
+        }, headers=cors_hdrs)
+
+    if request.method == 'POST':
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({'error': 'Geçersiz JSON'}, status=400, headers=cors_hdrs)
+        action = str((body or {}).get('action') or '')
+
+        if action == 'toggle_dm_allow':
+            uid = re.sub(r'[^0-9]', '', str(body.get('user_id') or ''))
+            if not uid:
+                return web.json_response({'error': 'Geçersiz Discord ID'}, status=400, headers=cors_hdrs)
+            allow = bool(body.get('allow'))
+            name = str(body.get('name') or '').strip()
+            async with httpx.AsyncClient(timeout=10.0) as cli:
+                if allow:
+                    if not name or name == uid:
+                        try:
+                            mr = await cli.get(
+                                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                                headers={'Authorization': f'Bot {BOT_TOKEN}'}
+                            )
+                            if mr.status_code == 200:
+                                md = mr.json()
+                                mu = md.get('user') or {}
+                                name = md.get('nick') or mu.get('global_name') or mu.get('username') or uid
+                        except Exception:
+                            pass
+                    ai_dm_allowed_users[uid] = (name or uid)[:80]
+                else:
+                    ai_dm_allowed_users.pop(uid, None)
+                _save_ai_memory_local()
+                asyncio.create_task(_push_ai_memory_to_remote(cli))
+            return web.json_response({'ok': True, 'dm_allowed_users': dict(ai_dm_allowed_users)}, headers=cors_hdrs)
+
+        if action == 'send_dm':
+            uid = re.sub(r'[^0-9]', '', str(body.get('user_id') or ''))
+            text = str(body.get('content') or '').strip()[:1950]
+            name = str(body.get('name') or '').strip()
+            if not uid or not text:
+                return web.json_response({'error': 'user_id ve content gerekli'}, status=400, headers=cors_hdrs)
+            d_hdrs = {'Authorization': f'Bot {BOT_TOKEN}', 'Content-Type': 'application/json'}
+            async with httpx.AsyncClient(timeout=12.0) as cli:
+                op = await cli.post("https://discord.com/api/v10/users/@me/channels", headers=d_hdrs, json={'recipient_id': uid})
+                if op.status_code not in (200, 201):
+                    return web.json_response({'error': f'DM kanalı açılamadı (HTTP {op.status_code})'}, status=502, headers=cors_hdrs)
+                dm_cid = str(op.json().get('id') or '')
+                sd = await cli.post(f"https://discord.com/api/v10/channels/{dm_cid}/messages", headers=d_hdrs, json={'content': text})
+                if sd.status_code == 403:
+                    return web.json_response({'error': 'Kullanıcının DM kutusu kapalı.'}, status=403, headers=cors_hdrs)
+                if sd.status_code not in (200, 201):
+                    return web.json_response({'error': f'DM gönderilemedi (HTTP {sd.status_code})'}, status=502, headers=cors_hdrs)
+                _append_bot_dm_local(uid, '', name, '', 'out', text, 'admin_panel')
+            return web.json_response({'ok': True}, headers=cors_hdrs)
+
+        if action == 'clear_conversation':
+            uid = re.sub(r'[^0-9]', '', str(body.get('user_id') or ''))
+            if uid and uid in bot_dm_conversations:
+                bot_dm_conversations.pop(uid, None)
+                _save_bot_dm_logs_local()
+            return web.json_response({'ok': True}, headers=cors_hdrs)
+
+        return web.json_response({'error': 'Bilinmeyen işlem'}, status=400, headers=cors_hdrs)
+
+    return web.json_response({'error': 'Method not allowed'}, status=405, headers=cors_hdrs)
+
+
 async def _log_bot_dm_to_remote(http_client: httpx.AsyncClient, user_id: str, username: str, display_name: str, avatar_url: str, direction: str, content: str, source: str = ''):
-    """Bot ile yapılan DM konuşmalarını Egeva Admin paneli için egeva.tr'ye kaydeder."""
+    """Bot ile yapılan DM konuşmalarını hem Render RAM/disk'e hem de yedek olarak egeva.tr'ye kaydeder."""
     if not user_id or not str(content or '').strip():
         return
+    now_i = int(time.time())
+    _append_bot_dm_local(user_id, username, display_name, avatar_url, direction, content, source, now_i)
     payload = {
         'user_id': str(user_id),
         'username': str(username or '')[:80],
@@ -4211,9 +4406,9 @@ async def _log_bot_dm_to_remote(http_client: httpx.AsyncClient, user_id: str, us
         'direction': 'out' if direction == 'out' else 'in',
         'content': str(content)[:2000],
         'source': str(source or '')[:40],
-        'ts': int(time.time()),
+        'ts': now_i,
     }
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             r = await http_client.post(
                 BOT_DM_LOGS_URL,
@@ -4223,15 +4418,12 @@ async def _log_bot_dm_to_remote(http_client: httpx.AsyncClient, user_id: str, us
             )
             if r.status_code == 200:
                 return
-            if r.status_code == 503 and attempt < 2:
+            if r.status_code == 503 and attempt < 1:
                 await asyncio.sleep(1.0)
                 continue
             return
         except Exception:
-            if attempt < 2:
-                await asyncio.sleep(1.0)
-            else:
-                return
+            return
 
 
 def _add_ai_memory_fact(target_uid: str, fact: str, name: str = '') -> bool:
