@@ -4183,6 +4183,9 @@ async def _sync_ai_memory_from_remote(http_client: httpx.AsyncClient):
                                     'facts': [str(x).strip() for x in (ent.get('facts') or []) if str(x).strip()][:30]
                                 }
                         ai_long_term_memory['users'] = loaded_users
+                    if isinstance(data.get('firebase_api_key'), str) and data['firebase_api_key'].strip():
+                        global FIREBASE_WEB_API_KEY
+                        FIREBASE_WEB_API_KEY = data['firebase_api_key'].strip()
                     _last_mem_sync_ts = time.time()
                     _save_ai_allowed_users()
                     logging.info(
@@ -4203,7 +4206,7 @@ async def _sync_ai_memory_from_remote(http_client: httpx.AsyncClient):
 
 
 BOT_DM_LOGS_FILE = os.path.join(BASE_DIR, 'bot_dm_logs.json')
-FIREBASE_WEB_API_KEY = os.environ.get('FIREBASE_API_KEY', 'AIzaSyAURb-TC8-veqJ561zg0Wokv1kthOv1Vm8').strip()
+FIREBASE_WEB_API_KEY = os.environ.get('FIREBASE_API_KEY', '').strip()
 _owner_token_cache = {}  # token -> expiry_ts
 
 
@@ -4277,6 +4280,10 @@ async def _verify_owner_firebase_token(auth_header: str) -> tuple:
         return True, 'ok'
     try:
         async with httpx.AsyncClient(timeout=10.0) as cli:
+            if not FIREBASE_WEB_API_KEY:
+                await _sync_ai_memory_from_remote(cli)
+            if not FIREBASE_WEB_API_KEY:
+                return False, 'Firebase doğrulama anahtarı henüz yüklenmedi, birkaç saniye sonra tekrar dene.'
             r = await cli.post(
                 f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={urllib.parse.quote(FIREBASE_WEB_API_KEY)}",
                 json={'idToken': token}
