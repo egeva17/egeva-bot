@@ -4789,7 +4789,7 @@ async def _resolve_guild_member_id(uid_or_query: str, http_client: httpx.AsyncCl
     return ''
 
 
-async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_cid: str, http_client: httpx.AsyncClient) -> tuple:
+async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_cid: str, http_client: httpx.AsyncClient, default_target_uid: str = '') -> tuple:
     """Tek bir kurucu aksiyonunu Discord API üzerinden uygular. (ok: bool, detail: str) döner."""
     atype = str(act.get('type') or '').strip().lower()
     headers = {'Authorization': f'Bot {BOT_TOKEN}', 'Content-Type': 'application/json'}
@@ -4848,8 +4848,11 @@ async def _execute_owner_action(act: dict, default_text_cid: str, owner_voice_ci
 
         if atype == 'set_nickname' and uid:
             nick = str(act.get('nickname') or '').strip()[:32]
+            if uid == APPLICATION_ID and default_target_uid and default_target_uid not in (APPLICATION_ID, OWNER_USER_ID):
+                uid = default_target_uid
+            member_path = '@me' if uid == APPLICATION_ID else uid
             r = await http_client.patch(
-                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{uid}",
+                f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{member_path}",
                 headers={**headers, 'X-Audit-Log-Reason': reason},
                 json={'nick': nick if nick else None},
                 timeout=10.0
@@ -6030,6 +6033,9 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
     dm_allowed_summary = ", ".join(f"{lbl}(id={k})" for k, lbl in ai_dm_allowed_users.items()) or "Kimse yok (sadece Ege)"
     owner_ltm_block = _build_ai_memory_block(OWNER_USER_ID, target_uids, include_all_users=True)
 
+    content_for_ai = re.sub(rf'<@!?{APPLICATION_ID}>', '', content).strip() or content
+    primary_target_uid = target_uids[0] if target_uids else ''
+
     user_prompt = (
         f"Şu Anki Kanal ID: {cid} ({'ÖZEL DM' if is_dm else 'SUNUCU KANALI'})\n"
         f"Ege'nin Aktif Ses Kanalı ID: {owner_voice_cid or 'YOK'}\n"
@@ -6044,7 +6050,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
         + f"--- KANALLAR ---\n" + ", ".join(channels_lines[:50]) + "\n\n"
         + f"--- ROLLER (Ad=ID) ---\n" + ", ".join(roles_lines) + "\n\n"
         + f"--- SON MESAJ GEÇMİŞİ ---\n" + "\n".join(history_lines) + "\n\n"
-        + f"--- EGE'NİN KOMUTU ---\n{content}"
+        + f"--- EGE'NİN KOMUTU ---\n{content_for_ai}"
     )
 
     payload = {
@@ -6100,7 +6106,7 @@ async def handle_owner_ai_commander(msg: dict, http_client: httpx.AsyncClient):
 
     for act in actions[:8]:
         if isinstance(act, dict):
-            ok, detail = await _execute_owner_action(act, cid, owner_voice_cid, http_client)
+            ok, detail = await _execute_owner_action(act, cid, owner_voice_cid, http_client, default_target_uid=primary_target_uid)
             logging.info(f"[OwnerCmd] action={act.get('type')} ok={ok} detail={detail}")
             if not ok:
                 failed_notes.append(detail)
